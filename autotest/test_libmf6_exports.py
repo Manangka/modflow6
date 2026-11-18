@@ -143,7 +143,7 @@ def test_generate_exports_def(tmp_path):
 
 
 def test_generate_exports_map(tmp_path):
-    text = generate(tmp_path, "map", "--define", "__WITH_MPI__")
+    text = generate(tmp_path, "map", "-D__WITH_PETSC__", "-D__WITH_MPI__")
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     match = re.fullmatch(r"\s*\{\s*global:(.*?)local:\s*\*;\s*\};\s*", text, re.S)
     assert match, text

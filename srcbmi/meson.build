@@ -12,10 +12,6 @@ message('MODFLOW 6 shared library name:', 'lib' + buildname)
 # Only the public C API, i.e. all bind(C, name=...) entities in the sources
 # above, is exported from the shared library. The export list is generated in
 # the format of the platform's linker.
-export_defines = []
-if is_parallel_build
-  export_defines += ['--define', '__WITH_MPI__']
-endif
 if build_machine.system() == 'windows'
   export_format = 'def'
 elif build_machine.system() == 'darwin'
@@ -32,7 +28,7 @@ export_list = custom_target(
     files('generate_exports.py'),
     '--format', export_format,
     '--output', '@OUTPUT@',
-    export_defines,
+    extra_cmp_args,  # preprocessor macros, e.g. -D__WITH_MPI__
     '@INPUT@',
   ],
 )

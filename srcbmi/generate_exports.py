@@ -10,10 +10,11 @@ format of the target platform's linker:
   exports  macOS exported symbols list (ld -exported_symbols_list)
 
 Entities inside preprocessor blocks (e.g. #if defined(__WITH_MPI__)) are
-only exported when the corresponding macros are passed with --define.
+only exported when the corresponding macros are passed with -D, the same
+compiler-style flags used to compile the sources (-DNAME or -DNAME=VALUE).
 
 Usage:
-  python generate_exports.py --format def --output libmf6.def [--define X] SRC...
+  python generate_exports.py --format def --output libmf6.def [-DNAME...] SRC...
 
 SRC can be source files or directories, which are searched for *.f90/*.F90.
 This script is run by meson (srcbmi/meson.build) and by the Visual Studio
@@ -194,7 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=sorted(FORMATS), required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument(
-        "--define", action="append", default=[], help="preprocessor macro to define"
+        "-D",
+        dest="defines",
+        metavar="NAME[=VALUE]",
+        action="append",
+        default=[],
+        help="preprocessor macro to define",
     )
     parser.add_argument(
         "--if-changed",
@@ -204,7 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("sources", nargs="+", help="source files or directories")
     args = parser.parse_args(argv)
 
-    text = FORMATS[args.format](collect_symbols(args.sources, set(args.define)))
+    defines = {d.split("=", 1)[0] for d in args.defines}
+    text = FORMATS[args.format](collect_symbols(args.sources, defines))
     if args.if_changed and args.output.is_file() and args.output.read_text() == text:
         return 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
