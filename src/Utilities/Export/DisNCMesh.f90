@@ -9,7 +9,7 @@ module MeshDisModelModule
 
   use KindModule, only: DP, I4B, LGP
   use ConstantsModule, only: LINELENGTH, LENBIGLINE, LENCOMPONENTNAME, &
-                             LENMEMPATH, DNODATA, DZERO
+                             LENMEMPATH, DNODATA, DZERO, DHALF
   use SimVariablesModule, only: errmsg
   use SimModule, only: store_error, store_error_filename
   use MemoryManagerModule, only: mem_setptr
@@ -17,7 +17,7 @@ module MeshDisModelModule
   use CharacterStringModule, only: CharacterStringType
   use MeshModelModule, only: Mesh2dModelType, MeshNCDimIdType, MeshNCVarIdType, &
                              ncvar_chunk, ncvar_deflate, ncvar_gridmap, &
-                             ncvar_mf6attr
+                             ncvar_mf6attr, ncvar_layer
   use NCModelExportModule, only: export_longname, export_varname
   use DisModule, only: DisType
   use NetCDFCommonModule, only: nf_verify
@@ -183,7 +183,7 @@ contains
   !> @brief netcdf export package dynamic input
   !<
   subroutine package_step(this, export_pkg)
-    use TdisModule, only: totim, kper
+    use TdisModule, only: totim, kper, perlen
     use DefinitionSelectModule, only: get_param_definition_type
     use NCModelExportModule, only: ExportPackageType
     class(Mesh2dDisExportType), intent(inout) :: this
@@ -195,15 +195,17 @@ contains
     character(len=LINELENGTH) :: nc_tag
     integer(I4B) :: iaux, iparam, nvals
     integer(I4B) :: k, n
-    integer(I4B), pointer :: nbound
 
     ! initialize
     iaux = 0
 
-    ! export defined period input
+    ! update input in effect for this period
+    call export_pkg%update_state()
+
+    ! export period input in effect
     do iparam = 1, export_pkg%nparam
-      ! check if variable was read this period
-      if (export_pkg%param_reads(iparam)%invar < 1) cycle
+      ! check if variable has input in effect
+      if (.not. export_pkg%param_state(iparam)) cycle
 
       ! set input definition
       idt => &
@@ -246,11 +248,7 @@ contains
             this%var_ids%export(k) = export_pkg%varids_param(iparam, k)
           end do
           call mem_setptr(dbl1d, idt%mf6varname, export_pkg%mf6_input%mempath)
-          call mem_setptr(int1d, 'NODEULIST', export_pkg%mf6_input%mempath)
-          call mem_setptr(nbound, 'NBOUND', export_pkg%mf6_input%mempath)
-          do n = 1, nbound
-            nodes(int1d(n)) = dbl1d(n)
-          end do
+          call export_pkg%user_nodes(dbl1d, nodes)
           call nc_export_dbl1d(nodes, this%ncid, this%dim_ids, this%x_dim, &
                                this%y_dim, this%var_ids, this%dis, idt, &
                                export_pkg%mf6_input%mempath, nc_tag, &
@@ -267,6 +265,7 @@ contains
           nvals = this%dis%nrow * this%dis%ncol
           allocate (nodes(nvals))
           do iaux = 1, size(dbl2d, dim=1) !naux
+            if (.not. export_pkg%aux_state(iaux)) cycle
             this%var_ids%export(1) = export_pkg%varids_aux(iaux, 1)
             do n = 1, nvals
               nodes(n) = dbl2d(iaux, n)
@@ -282,16 +281,13 @@ contains
         case ('NAUX NODES')
           nvals = this%dis%nodesuser
           allocate (nodes(nvals))
-          call mem_setptr(int1d, 'NODEULIST', export_pkg%mf6_input%mempath)
-          call mem_setptr(nbound, 'NBOUND', export_pkg%mf6_input%mempath)
           do iaux = 1, size(dbl2d, dim=1) ! naux
+            if (.not. export_pkg%aux_state(iaux)) cycle
             nodes = DNODATA
             do k = 1, this%dis%nlay
               this%var_ids%export(k) = export_pkg%varids_aux(iaux, k)
             end do
-            do n = 1, nbound
-              nodes(int1d(n)) = dbl2d(iaux, n)
-            end do
+            call export_pkg%user_nodes(dbl2d(iaux, :), nodes)
             call nc_export_dbl1d(nodes, this%ncid, this%dim_ids, this%x_dim, &
                                  this%y_dim, this%var_ids, this%dis, idt, &
                                  export_pkg%mf6_input%mempath, nc_tag, &
@@ -312,6 +308,18 @@ contains
     call nf_verify(nf90_put_var(this%ncid, this%var_ids%time, &
                                 totim, start=(/kper/)), &
                    this%nc_fname)
+
+    ! write stress period time bounds; the period start is also the end
+    ! of the previous period
+    call nf_verify(nf90_put_var(this%ncid, this%var_ids%time_bnds, &
+                                (/totim, totim + perlen(kper)/), &
+                                start=(/1, kper/), count=(/2, 1/)), &
+                   this%nc_fname)
+    if (kper > 1) then
+      call nf_verify(nf90_put_var(this%ncid, this%var_ids%time_bnds, &
+                                  totim, start=(/2, kper - 1/)), &
+                     this%nc_fname)
+    end if
 
     ! synchronize file
     call nf_verify(nf90_sync(this%ncid), this%nc_fname)
@@ -389,6 +397,9 @@ contains
     use ConstantsModule, only: MVALIDATE
     use SimVariablesModule, only: isim_mode
     class(Mesh2dDisExportType), intent(inout) :: this
+    integer(I4B) :: k
+    character(len=LINELENGTH) :: varname
+    character(len=LINELENGTH) :: elev_longname
 
     if (isim_mode /= MVALIDATE .or. this%pkglist%Count() > 0) then
       ! time
@@ -407,6 +418,16 @@ contains
                                   'time'), this%nc_fname)
       call nf_verify(nf90_put_att(this%ncid, this%var_ids%time, 'long_name', &
                                   'time'), this%nc_fname)
+      ! stress period bounds of the time coordinate (CF-1.13 7.1)
+      if (isim_mode == MVALIDATE) then
+        call nf_verify(nf90_def_dim(this%ncid, 'bnd', 2, this%dim_ids%bnd), &
+                       this%nc_fname)
+        call nf_verify(nf90_put_att(this%ncid, this%var_ids%time, 'bounds', &
+                                    'time_bnds'), this%nc_fname)
+        call nf_verify(nf90_def_var(this%ncid, 'time_bnds', NF90_DOUBLE, &
+                                    (/this%dim_ids%bnd, this%dim_ids%time/), &
+                                    this%var_ids%time_bnds), this%nc_fname)
+      end if
     end if
 
     ! mesh
@@ -440,6 +461,36 @@ contains
                                 'down'), this%nc_fname)
     call nf_verify(nf90_put_att(this%ncid, this%var_ids%layer, 'long_name', &
                                 'model layer'), this%nc_fname)
+
+    ! z_l1, z_l2, ... : per-layer cell center elevation auxiliary
+    ! coordinates -- real vertical position, unlike the discrete layer
+    ! index. Always written, independent of CRS/NCF configuration; split
+    ! per layer since face-indexed variables carry no layer dimension to
+    ! legally reference a combined z(layer, nmesh_face) coordinate
+    ! (CF-1.13 5.2).
+    allocate (this%var_ids%elevation(this%nlay))
+    do k = 1, this%nlay
+      write (varname, '(a,i0)') 'z_l', k
+      call nf_verify(nf90_def_var(this%ncid, trim(varname), NF90_DOUBLE, &
+                                  (/this%dim_ids%nmesh_face/), &
+                                  this%var_ids%elevation(k)), this%nc_fname)
+      call ncvar_chunk(this%ncid, this%var_ids%elevation(k), this%chunk_face, &
+                       this%nc_fname)
+      call ncvar_deflate(this%ncid, this%var_ids%elevation(k), this%deflate, &
+                         this%shuffle, this%nc_fname)
+      call nf_verify(nf90_put_att(this%ncid, this%var_ids%elevation(k), &
+                                  'units', this%lenunits), this%nc_fname)
+      call nf_verify(nf90_put_att(this%ncid, this%var_ids%elevation(k), &
+                                  'standard_name', 'altitude'), this%nc_fname)
+      call nf_verify(nf90_put_att(this%ncid, this%var_ids%elevation(k), &
+                                  'positive', 'up'), this%nc_fname)
+      write (elev_longname, '(a,i0,a)') 'cell center elevation (layer ', &
+        k, ')'
+      call nf_verify(nf90_put_att(this%ncid, this%var_ids%elevation(k), &
+                                  'long_name', trim(elev_longname)), &
+                     this%nc_fname)
+      call ncvar_layer(this%ncid, this%var_ids%elevation(k), k, this%nc_fname)
+    end do
   end subroutine define_dim
 
   !> @brief netcdf export add mesh information
@@ -454,6 +505,7 @@ contains
     real(DP) :: x, y, x_transform, y_transform
     real(DP), dimension(:), allocatable :: node_x, node_y
     real(DP), dimension(:), allocatable :: cell_x, cell_y
+    real(DP), dimension(:), allocatable :: elev_face
 
     ! initialize max vertices required to define cell
     maxvert = 4
@@ -530,6 +582,29 @@ contains
                    this%nc_fname)
     call nf_verify(nf90_put_var(this%ncid, this%var_ids%mesh_face_y, cell_y), &
                    this%nc_fname)
+
+    ! set and write z_l1, z_l2, ... face-flattened cell center elevation
+    ! arrays, reusing the same (row outer, col inner, cnt incrementing)
+    ! face-order convention as cell_x/cell_y above
+    allocate (elev_face((this%dis%ncol * this%dis%nrow)))
+    do k = 1, this%nlay
+      cnt = 1
+      do j = 1, this%dis%nrow
+        do i = 1, this%dis%ncol
+          if (k == 1) then
+            elev_face(cnt) = (this%dis%top2d(i, j) + &
+                              this%dis%bot3d(i, j, k)) * DHALF
+          else
+            elev_face(cnt) = (this%dis%bot3d(i, j, k - 1) + &
+                              this%dis%bot3d(i, j, k)) * DHALF
+          end if
+          cnt = cnt + 1
+        end do
+      end do
+      call nf_verify(nf90_put_var(this%ncid, this%var_ids%elevation(k), &
+                                  elev_face), this%nc_fname)
+    end do
+    deallocate (elev_face)
 
     ! set face nodes array
     cnt = 0
@@ -663,7 +738,7 @@ contains
 
         ! add grid mapping for face-indexed variables
         if (axis_dim == dim_ids%nmesh_face) then
-          call ncvar_gridmap(ncid, var_id(1), gridmap_name, nc_fname)
+          call ncvar_gridmap(ncid, var_id(1), gridmap_name, 0, nc_fname)
         end if
 
         ! add mf6 attr
@@ -719,7 +794,7 @@ contains
                                       longname), nc_fname)
 
           ! add grid mapping and mf6 attr
-          call ncvar_gridmap(ncid, var_id(k), gridmap_name, nc_fname)
+          call ncvar_gridmap(ncid, var_id(k), gridmap_name, k, nc_fname)
           call ncvar_mf6attr(ncid, var_id(k), k, 0, nc_tag, nc_fname)
         end do
 
@@ -792,7 +867,7 @@ contains
                                 longname), nc_fname)
 
     ! add grid mapping and mf6 attr
-    call ncvar_gridmap(ncid, var_id, gridmap_name, nc_fname)
+    call ncvar_gridmap(ncid, var_id, gridmap_name, 0, nc_fname)
     call ncvar_mf6attr(ncid, var_id, 0, 0, nc_tag, nc_fname)
 
     ! exit define mode and write data
@@ -854,7 +929,7 @@ contains
                                   longname), nc_fname)
 
       ! add grid mapping and mf6 attr
-      call ncvar_gridmap(ncid, var_id(k), gridmap_name, nc_fname)
+      call ncvar_gridmap(ncid, var_id(k), gridmap_name, k, nc_fname)
       call ncvar_mf6attr(ncid, var_id(k), k, 0, nc_tag, nc_fname)
     end do
 
@@ -945,7 +1020,7 @@ contains
 
         ! add grid mapping for face-indexed variables
         if (axis_dim == dim_ids%nmesh_face) then
-          call ncvar_gridmap(ncid, var_id(1), gridmap_name, nc_fname)
+          call ncvar_gridmap(ncid, var_id(1), gridmap_name, 0, nc_fname)
         end if
 
         ! add mf6 attr
@@ -1004,7 +1079,7 @@ contains
                                       longname), nc_fname)
 
           ! add grid mapping and mf6 attr
-          call ncvar_gridmap(ncid, var_id(k), gridmap_name, nc_fname)
+          call ncvar_gridmap(ncid, var_id(k), gridmap_name, k, nc_fname)
           call ncvar_mf6attr(ncid, var_id(k), k, iaux, nc_tag, nc_fname)
         end do
 
@@ -1079,7 +1154,7 @@ contains
                                 longname), nc_fname)
 
     ! add grid mapping and mf6 attr
-    call ncvar_gridmap(ncid, var_id, gridmap_name, nc_fname)
+    call ncvar_gridmap(ncid, var_id, gridmap_name, 0, nc_fname)
     call ncvar_mf6attr(ncid, var_id, 0, 0, nc_tag, nc_fname)
 
     ! exit define mode and write data
@@ -1144,7 +1219,7 @@ contains
                                   longname), nc_fname)
 
       ! add grid mapping and mf6 attr
-      call ncvar_gridmap(ncid, var_id(k), gridmap_name, nc_fname)
+      call ncvar_gridmap(ncid, var_id(k), gridmap_name, k, nc_fname)
       call ncvar_mf6attr(ncid, var_id(k), k, 0, nc_tag, nc_fname)
     end do
 

@@ -12,6 +12,7 @@ module GwfBuyModule
   use NumericalPackageModule, only: NumericalPackageType
   use BaseDisModule, only: DisBaseType
   use GwfNpfModule, only: GwfNpfType
+  use GwfNpfFormulationModule, only: DEFAULT_FLOW
   use GwfBuyInputDataModule, only: GwfBuyInputDataType
   use MatrixBaseModule
 
@@ -57,11 +58,19 @@ module GwfBuyModule
     procedure :: buy_cf
     procedure :: buy_cf_bnd
     procedure :: buy_fc
+    procedure :: buy_fn
     procedure :: buy_ot_dv
     procedure :: buy_cq
     procedure :: buy_da
     procedure, private :: calcbuy
     procedure, private :: calchhterms
+    procedure, private :: calc_gbuy
+    procedure, private :: hh_weight_elev
+    procedure, private :: buy_hcond
+    procedure, private :: npf_sats
+    procedure, private :: upstream_cells
+    procedure, private :: npf_cond_correction
+    procedure, private :: add_newton_term
     procedure, private :: buy_calcdens
     procedure, private :: buy_calcelev
     procedure :: allocate_scalars
@@ -349,19 +358,19 @@ contains
     case ('GHB')
       !
       ! -- general head boundary
-      call buy_cf_ghb(packobj, hnew, this%dense, this%elev, this%denseref, &
+      call buy_cf_ghb(packobj, this%dense, this%elev, this%denseref, &
                       locelev, locdense, locconc, this%drhodc, this%crhoref, &
-                      this%ctemp, this%iform)
+                      this%ctemp)
     case ('RIV')
       !
       ! -- river
       call buy_cf_riv(packobj, hnew, this%dense, this%elev, this%denseref, &
                       locelev, locdense, locconc, this%drhodc, this%crhoref, &
-                      this%ctemp, this%iform)
+                      this%ctemp)
     case ('DRN')
       !
       ! -- drain
-      call buy_cf_drn(packobj, hnew, this%dense, this%denseref)
+      call buy_cf_drn(packobj, this%dense, this%denseref)
     case ('LAK')
       !
       ! -- lake
@@ -432,15 +441,13 @@ contains
 
   !> @brief Fill ghb coefficients
   !<
-  subroutine buy_cf_ghb(packobj, hnew, dense, elev, denseref, locelev, &
-                        locdense, locconc, drhodc, crhoref, ctemp, &
-                        iform)
+  subroutine buy_cf_ghb(packobj, dense, elev, denseref, locelev, &
+                        locdense, locconc, drhodc, crhoref, ctemp)
     ! -- modules
     use BndModule, only: BndType
     use GhbModule, only: GhbType
     class(BndType), pointer :: packobj
     ! -- dummy
-    real(DP), intent(in), dimension(:) :: hnew
     real(DP), intent(in), dimension(:) :: dense
     real(DP), intent(in), dimension(:) :: elev
     real(DP), intent(in) :: denseref
@@ -450,7 +457,6 @@ contains
     real(DP), dimension(:), intent(in) :: drhodc
     real(DP), dimension(:), intent(in) :: crhoref
     real(DP), dimension(:), intent(inout) :: ctemp
-    integer(I4B), intent(in) :: iform
     ! -- local
     integer(I4B) :: n
     integer(I4B) :: node
@@ -477,12 +483,12 @@ contains
         !
         ! -- boundary head and conductance
         hghb = packobj%bhead(n)
-        cond = packobj%cond(n)
+        cond = packobj%cond_mult(n)
         !
         ! -- calculate HCOF and RHS terms
         call calc_ghb_hcof_rhs_terms(denseref, denseghb, dense(node), &
-                                     elevghb, elev(node), hghb, hnew(node), &
-                                     cond, iform, rhsterm, hcofterm)
+                                     elevghb, elev(node), hghb, cond, &
+                                     rhsterm, hcofterm)
         packobj%hcof(n) = packobj%hcof(n) + hcofterm
         packobj%rhs(n) = packobj%rhs(n) - rhsterm
         !
@@ -491,10 +497,15 @@ contains
   end subroutine buy_cf_ghb
 
   !> @brief Calculate density hcof and rhs terms for ghb conditions
+  !!
+  !! These terms only affect the diagonal and cannot make the matrix
+  !! asymmetric, so they are added to the matrix for both hydraulic head
+  !! formulations. Lagging them on the right-hand side for HHFORMULATION_RHS
+  !! caused outer iterations to cycle when a RIV switched across rbot.
   !<
   subroutine calc_ghb_hcof_rhs_terms(denseref, denseghb, densenode, &
-                                     elevghb, elevnode, hghb, hnode, &
-                                     cond, iform, rhsterm, hcofterm)
+                                     elevghb, elevnode, hghb, &
+                                     cond, rhsterm, hcofterm)
     ! -- dummy
     real(DP), intent(in) :: denseref
     real(DP), intent(in) :: denseghb
@@ -502,9 +513,7 @@ contains
     real(DP), intent(in) :: elevghb
     real(DP), intent(in) :: elevnode
     real(DP), intent(in) :: hghb
-    real(DP), intent(in) :: hnode
     real(DP), intent(in) :: cond
-    integer(I4B), intent(in) :: iform
     real(DP), intent(inout) :: rhsterm
     real(DP), intent(inout) :: hcofterm
     ! -- local
@@ -519,28 +528,18 @@ contains
     !
     ! -- Add hcof terms
     hcofterm = -cond * t1
-    if (iform == 2) then
-      !
-      ! -- this term goes on RHS for iform == 1
-      hcofterm = hcofterm + DHALF * cond * t2
-    end if
+    hcofterm = hcofterm + DHALF * cond * t2
     !
     ! -- Add rhs terms
     rhsterm = cond * t1 * hghb
     rhsterm = rhsterm - cond * t2 * avgelev
     rhsterm = rhsterm + DHALF * cond * t2 * hghb
-    if (iform == 1) then
-      !
-      ! -- this term goes on LHS for iform == 2
-      rhsterm = rhsterm + DHALF * cond * t2 * hnode
-    end if
   end subroutine calc_ghb_hcof_rhs_terms
 
   !> @brief Fill riv coefficients
   !<
   subroutine buy_cf_riv(packobj, hnew, dense, elev, denseref, locelev, &
-                        locdense, locconc, drhodc, crhoref, ctemp, &
-                        iform)
+                        locdense, locconc, drhodc, crhoref, ctemp)
     ! -- modules
     use BndModule, only: BndType
     use RivModule, only: RivType
@@ -556,7 +555,6 @@ contains
     real(DP), dimension(:), intent(in) :: drhodc
     real(DP), dimension(:), intent(in) :: crhoref
     real(DP), dimension(:), intent(inout) :: ctemp
-    integer(I4B), intent(in) :: iform
     ! -- local
     integer(I4B) :: n
     integer(I4B) :: node
@@ -585,7 +583,7 @@ contains
         !
         ! -- boundary head and conductance
         hriv = packobj%stage(n)
-        cond = packobj%cond(n)
+        cond = packobj%cond_mult(n)
         rbot = packobj%rbot(n)
         !
         ! -- calculate and add terms depending on whether head is above rbot
@@ -593,8 +591,8 @@ contains
           !
           ! --calculate HCOF and RHS terms, similar to GHB in this case
           call calc_ghb_hcof_rhs_terms(denseref, denseriv, dense(node), &
-                                       elevriv, elev(node), hriv, hnew(node), &
-                                       cond, iform, rhsterm, hcofterm)
+                                       elevriv, elev(node), hriv, cond, &
+                                       rhsterm, hcofterm)
         else
           hcofterm = DZERO
           rhsterm = cond * (denseriv / denseref - DONE) * (hriv - rbot)
@@ -609,23 +607,18 @@ contains
 
   !> @brief Fill drn coefficients
   !<
-  subroutine buy_cf_drn(packobj, hnew, dense, denseref)
+  subroutine buy_cf_drn(packobj, dense, denseref)
     ! -- modules
     use BndModule, only: BndType
     use DrnModule, only: DrnType
     class(BndType), pointer :: packobj
     ! -- dummy
-    real(DP), intent(in), dimension(:) :: hnew
     real(DP), intent(in), dimension(:) :: dense
     real(DP), intent(in) :: denseref
     ! -- local
     integer(I4B) :: n
     integer(I4B) :: node
     real(DP) :: rho
-    real(DP) :: hbnd
-    real(DP) :: cond
-    real(DP) :: hcofterm
-    real(DP) :: rhsterm
     !
     ! -- Process density terms for each DRN
     select type (packobj)
@@ -633,15 +626,14 @@ contains
       do n = 1, packobj%nbound
         node = packobj%nodelist(n)
         if (packobj%ibound(node) <= 0) cycle
-        rho = dense(node)
-        hbnd = packobj%elev(n)
-        cond = packobj%cond(n)
-        if (hnew(node) > hbnd) then
-          hcofterm = -cond * (rho / denseref - DONE)
-          rhsterm = hcofterm * hbnd
-          packobj%hcof(n) = packobj%hcof(n) + hcofterm
-          packobj%rhs(n) = packobj%rhs(n) + rhsterm
-        end if
+        ! -- DRN uses the density of the discharging water. Scale the
+        !    assembled coefficients so AUXMULTNAME, AUXDEPTHNAME, and the
+        !    corresponding discharge elevation apply to the entire flux.
+        !    The Newton term for AUXDEPTHNAME in drn_fn is not scaled, so
+        !    the Jacobian is approximate, as for the other density terms.
+        rho = dense(node) / denseref
+        packobj%hcof(n) = rho * packobj%hcof(n)
+        packobj%rhs(n) = rho * packobj%rhs(n)
       end do
     end select
   end subroutine buy_cf_drn
@@ -817,7 +809,7 @@ contains
     real(DP), intent(inout), dimension(:) :: hnew
     ! -- local
     integer(I4B) :: n, m, ipos, idiag
-    real(DP) :: rhsterm, amatnn, amatnm
+    real(DP) :: rhsterm, amatnn, amatnm, dcond
     !
     ! -- initialize
     amatnn = DZERO
@@ -841,9 +833,125 @@ contains
         rhs(n) = rhs(n) - rhsterm
         call matrix_sln%add_value_pos(idxglo(idiag), -amatnn)
         call matrix_sln%add_value_pos(idxglo(ipos), amatnm)
+        !
+        ! -- Move the npf conductance to the flow-based upstream cell
+        dcond = this%npf_cond_correction(n, m, ipos, hnew)
+        if (dcond /= DZERO) then
+          call matrix_sln%add_value_pos(idxglo(idiag), -dcond)
+          call matrix_sln%add_value_pos(idxglo(ipos), dcond)
+        end if
       end do
     end do
   end subroutine buy_fc
+
+  !> @brief Fill Newton terms
+  !!
+  !! With the Newton formulation, the flow across a horizontal connection
+  !! is scaled by the saturation of the upstream cell, selected here from
+  !! the direction of the total (head plus buoyancy) flow. Add the
+  !! derivative of the buoyancy flow with respect to the upstream head and,
+  !! where npf selected a different upstream cell from the head difference,
+  !! move the npf Newton term to the flow-based upstream cell.
+  !<
+  subroutine buy_fn(this, kiter, matrix_sln, idxglo, rhs, hnew)
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B) :: kiter
+    class(MatrixBaseType), pointer :: matrix_sln
+    integer(I4B), intent(in), dimension(:) :: idxglo
+    real(DP), dimension(:), intent(inout) :: rhs
+    real(DP), intent(inout), dimension(:) :: hnew
+    ! -- local
+    integer(I4B) :: n, m, ipos, iuph, iupf
+    real(DP) :: gbuy, dh
+    !
+    if (this%npf%inewton == 0) return
+    do n = 1, this%dis%nodes
+      if (this%ibound(n) == 0) cycle
+      do ipos = this%dis%con%ia(n) + 1, this%dis%con%ia(n + 1) - 1
+        m = this%dis%con%ja(ipos)
+        if (m < n) cycle
+        if (this%ibound(m) == 0) cycle
+        if (this%dis%con%ihc(this%dis%con%jas(ipos)) == 0) cycle
+        if (this%npf%icelltype(n) == 0 .and. this%npf%icelltype(m) == 0) cycle
+        call this%upstream_cells(n, m, ipos, hnew(n), hnew(m), iuph, iupf, &
+                                 gbuy)
+        !
+        ! -- buoyancy flow
+        call this%add_newton_term(n, m, ipos, iupf, gbuy, matrix_sln, &
+                                  idxglo, rhs, hnew)
+        !
+        ! -- npf flow, where npf used the head-based upstream cell
+        if (iupf /= iuph .and. this%dis%con%mask(ipos) /= 0 .and. &
+            this%npf%iformulation(ipos) == DEFAULT_FLOW) then
+          dh = hnew(m) - hnew(n)
+          call this%add_newton_term(n, m, ipos, iuph, -dh, matrix_sln, &
+                                    idxglo, rhs, hnew)
+          call this%add_newton_term(n, m, ipos, iupf, dh, matrix_sln, &
+                                    idxglo, rhs, hnew)
+        end if
+      end do
+    end do
+  end subroutine buy_fn
+
+  !> @brief Add a Newton upstream-saturation term for connection n-m
+  !!
+  !! For a flow into n of condsat * sat(iu) * drive, add the derivative with
+  !! respect to the head of the upstream cell iu to rows n and m. This
+  !! mirrors the fill pattern and upstream thickness used by npf.
+  !!
+  !! As in npf, the saturation derivative is evaluated with the top and
+  !! bottom of the upstream cell. With the HIGHEST_CELL_SATURATION option the
+  !! conductance uses saturations evaluated with the top and bottom of the
+  !! cell with the higher bottom, so where the upstream cell is not that cell
+  !! the derivative does not match the saturation used in the flow. This
+  !! affects only the convergence path, not the converged solution.
+  !<
+  subroutine add_newton_term(this, n, m, ipos, iu, drive, matrix_sln, &
+                             idxglo, rhs, hnew)
+    ! -- modules
+    use SmoothingModule, only: sQuadraticSaturationDerivative
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n !< node n (n < m)
+    integer(I4B), intent(in) :: m !< node m
+    integer(I4B), intent(in) :: ipos !< position of connection n-m in row n
+    integer(I4B), intent(in) :: iu !< upstream node (n or m)
+    real(DP), intent(in) :: drive !< flow into n per unit conductance
+    class(MatrixBaseType), pointer :: matrix_sln
+    integer(I4B), intent(in), dimension(:) :: idxglo
+    real(DP), dimension(:), intent(inout) :: rhs
+    real(DP), intent(in), dimension(:) :: hnew
+    ! -- local
+    integer(I4B) :: isympos
+    real(DP) :: topup, botup, derv, term
+    !
+    if (drive == DZERO) return
+    if (this%npf%icelltype(iu) == 0) return
+    isympos = this%dis%con%jas(ipos)
+    topup = this%dis%top(iu)
+    botup = this%dis%bot(iu)
+    if (this%dis%con%ihc(isympos) == 2) then
+      topup = min(this%dis%top(n), this%dis%top(m))
+      botup = max(this%dis%bot(n), this%dis%bot(m))
+    end if
+    derv = sQuadraticSaturationDerivative(topup, botup, hnew(iu), &
+                                          this%npf%satomega)
+    term = this%npf%condsat(isympos) * derv * drive
+    rhs(n) = rhs(n) + term * hnew(iu)
+    rhs(m) = rhs(m) - term * hnew(iu)
+    if (iu == n) then
+      call matrix_sln%add_value_pos(idxglo(this%dis%con%ia(n)), term)
+      if (this%ibound(m) > 0) then
+        call matrix_sln%add_value_pos(idxglo(this%dis%con%isym(ipos)), -term)
+      end if
+    else
+      if (this%ibound(n) > 0) then
+        call matrix_sln%add_value_pos(idxglo(ipos), term)
+      end if
+      call matrix_sln%add_value_pos(idxglo(this%dis%con%ia(m)), -term)
+    end if
+  end subroutine add_newton_term
 
   !> @brief Save density array to binary file
   !<
@@ -907,6 +1015,10 @@ contains
                                 amatnn, amatnm)
           deltaQ = amatnm * hnew(m) - amatnn * hnew(n) + rhsterm
         end if
+        !
+        ! -- npf flow moved to the flow-based upstream cell
+        deltaQ = deltaQ + this%npf_cond_correction(n, m, ipos, hnew) * &
+                 (hnew(m) - hnew(n))
         flowja(ipos) = flowja(ipos) + deltaQ
         flowja(this%dis%con%isym(ipos)) = flowja(this%dis%con%isym(ipos)) - &
                                           deltaQ
@@ -947,7 +1059,7 @@ contains
     call this%NumericalPackageType%da()
   end subroutine buy_da
 
-  !> @ brief Source dimensions for package
+  !> @brief Source dimensions for package
   !<
   subroutine source_dimensions(this)
     ! -- modules
@@ -973,7 +1085,7 @@ contains
     end if
   end subroutine source_dimensions
 
-  !> @ brief source packagedata for package
+  !> @brief source packagedata for package
   !<
   subroutine source_packagedata(this)
     ! -- modules
@@ -1089,7 +1201,7 @@ contains
   !<
   subroutine calcbuy(this, n, m, icon, hn, hm, buy)
     ! -- modules
-    use GwfConductanceUtilsModule, only: hcond, vcond
+    use GwfConductanceUtilsModule, only: vcond
     ! -- dummy
     class(GwfBuyType) :: this
     integer(I4B), intent(in) :: n
@@ -1148,19 +1260,7 @@ contains
                    this%dis%bot(n), this%dis%bot(m), &
                    this%dis%con%hwva(this%dis%con%jas(icon)))
     else
-      cond = hcond(this%ibound(n), this%ibound(m), &
-                   this%npf%icelltype(n), this%npf%icelltype(m), &
-                   this%npf%inewton, &
-                   this%dis%con%ihc(this%dis%con%jas(icon)), &
-                   this%npf%icellavg, &
-                   this%npf%condsat(this%dis%con%jas(icon)), &
-                   hn, hm, this%npf%sat(n), this%npf%sat(m), &
-                   hyn, hym, &
-                   this%dis%top(n), this%dis%top(m), &
-                   this%dis%bot(n), this%dis%bot(m), &
-                   this%dis%con%cl1(this%dis%con%jas(icon)), &
-                   this%dis%con%cl2(this%dis%con%jas(icon)), &
-                   this%dis%con%hwva(this%dis%con%jas(icon)))
+      cond = this%buy_hcond(n, m, icon, hn, hm, hyn, hym)
     end if
     !
     ! -- Calculate buoyancy term
@@ -1171,7 +1271,7 @@ contains
   !<
   subroutine calchhterms(this, n, m, icon, hn, hm, rhsterm, amatnn, amatnm)
     ! -- modules
-    use GwfConductanceUtilsModule, only: hcond, vcond
+    use GwfConductanceUtilsModule, only: vcond
     ! -- dummy
     class(GwfBuyType) :: this
     integer(I4B), intent(in) :: n
@@ -1184,7 +1284,7 @@ contains
     real(DP), intent(inout) :: amatnm
     ! -- local
     integer(I4B) :: ihc
-    real(DP) :: densen, densem, cl1, cl2, avgdense, wt, elevn, elevm, cond
+    real(DP) :: densen, densem, cl1, cl2, wt, elevn, elevm, cond
     real(DP) :: rhonormn, rhonormm
     real(DP) :: rhoterm
     real(DP) :: elevnm
@@ -1192,7 +1292,7 @@ contains
     real(DP) :: hyn
     real(DP) :: hym
     !
-    ! -- Average density
+    ! -- Densities, and the density weight from the connection lengths
     densen = this%dense(n)
     densem = this%dense(m)
     if (m > n) then
@@ -1203,11 +1303,9 @@ contains
       cl2 = this%dis%con%cl1(this%dis%con%jas(icon))
     end if
     wt = cl1 / (cl1 + cl2)
-    avgdense = wt * densen + (1.0 - wt) * densem
     !
-    ! -- Elevations
-    elevn = this%elev(n)
-    elevm = this%elev(m)
+    ! -- Elevations, and weight consistent with them
+    call this%hh_weight_elev(n, m, icon, wt, elevn, elevm)
     elevnm = (DONE - wt) * elevn + wt * elevm
     !
     ihc = this%dis%con%ihc(this%dis%con%jas(icon))
@@ -1227,19 +1325,7 @@ contains
                    this%dis%bot(n), this%dis%bot(m), &
                    this%dis%con%hwva(this%dis%con%jas(icon)))
     else
-      cond = hcond(this%ibound(n), this%ibound(m), &
-                   this%npf%icelltype(n), this%npf%icelltype(m), &
-                   this%npf%inewton, &
-                   this%dis%con%ihc(this%dis%con%jas(icon)), &
-                   this%npf%icellavg, &
-                   this%npf%condsat(this%dis%con%jas(icon)), &
-                   hn, hm, this%npf%sat(n), this%npf%sat(m), &
-                   hyn, hym, &
-                   this%dis%top(n), this%dis%top(m), &
-                   this%dis%bot(n), this%dis%bot(m), &
-                   this%dis%con%cl1(this%dis%con%jas(icon)), &
-                   this%dis%con%cl2(this%dis%con%jas(icon)), &
-                   this%dis%con%hwva(this%dis%con%jas(icon)))
+      cond = this%buy_hcond(n, m, icon, hn, hm, hyn, hym)
     end if
     !
     ! -- Calculate terms
@@ -1259,6 +1345,288 @@ contains
       amatnm = amatnm + cond * wt * (rhonormm - rhonormn)
     end if
   end subroutine calchhterms
+
+  !> @brief Saturations used by npf for a horizontal connection
+  !!
+  !! The cell saturations, adjusted as npf does when the
+  !! HIGHEST_CELL_SATURATION option is active.
+  !<
+  subroutine npf_sats(this, n, m, hn, hm, satn, satm)
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n
+    integer(I4B), intent(in) :: m
+    real(DP), intent(in) :: hn
+    real(DP), intent(in) :: hm
+    real(DP), intent(out) :: satn
+    real(DP), intent(out) :: satm
+    !
+    satn = this%npf%sat(n)
+    satm = this%npf%sat(m)
+    if (this%npf%ihighcellsat /= 0) then
+      call this%npf%highest_cell_saturation(n, m, hn, hm, satn, satm)
+    end if
+  end subroutine npf_sats
+
+  !> @brief Horizontal conductance for the buoyancy flow
+  !!
+  !! Same as the npf conductance except that, with the Newton formulation,
+  !! the upstream cell is selected from the direction of the total flow.
+  !! The flow-based upstream cell is always used, rather than only where it
+  !! differs from the head-based one: hcond breaks a tie in the heads in the
+  !! orientation of the calling row, so at equal heads the two rows of a
+  !! connection could otherwise use the saturations of different cells.
+  !<
+  function buy_hcond(this, n, m, icon, hn, hm, hyn, hym) result(cond)
+    ! -- modules
+    use GwfConductanceUtilsModule, only: hcond
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n
+    integer(I4B), intent(in) :: m
+    integer(I4B), intent(in) :: icon
+    real(DP), intent(in) :: hn
+    real(DP), intent(in) :: hm
+    real(DP), intent(in) :: hyn !< effective hydraulic conductivity of n toward m
+    real(DP), intent(in) :: hym !< effective hydraulic conductivity of m toward n
+    ! -- return
+    real(DP) :: cond
+    ! -- local
+    integer(I4B) :: isympos, iuph, iupf
+    real(DP) :: gbuy, satn, satm
+    !
+    isympos = this%dis%con%jas(icon)
+    call this%npf_sats(n, m, hn, hm, satn, satm)
+    cond = hcond(this%ibound(n), this%ibound(m), &
+                 this%npf%icelltype(n), this%npf%icelltype(m), &
+                 this%npf%inewton, &
+                 this%dis%con%ihc(isympos), &
+                 this%npf%icellavg, &
+                 this%npf%condsat(isympos), &
+                 hn, hm, satn, satm, &
+                 hyn, hym, &
+                 this%dis%top(n), this%dis%top(m), &
+                 this%dis%bot(n), this%dis%bot(m), &
+                 this%dis%con%cl1(isympos), &
+                 this%dis%con%cl2(isympos), &
+                 this%dis%con%hwva(isympos))
+    !
+    ! -- Newton: scale by the saturation of the flow-based upstream cell
+    if (this%npf%inewton == 0) return
+    if (this%ibound(n) == 0 .or. this%ibound(m) == 0) return
+    if (this%npf%icelltype(n) == 0 .and. this%npf%icelltype(m) == 0) return
+    call this%upstream_cells(n, m, icon, hn, hm, iuph, iupf, gbuy)
+    if (iupf == n) then
+      cond = satn * this%npf%condsat(isympos)
+    else
+      cond = satm * this%npf%condsat(isympos)
+    end if
+  end function buy_hcond
+
+  !> @brief Head-based and flow-based Newton upstream cells
+  !!
+  !! npf selects the upstream cell of a horizontal connection from the head
+  !! difference: the cell with the higher head, or the higher-numbered cell
+  !! when the heads are equal. The buoyancy flow is generally not zero when
+  !! the heads are equal, so the flow (and the residual) would jump when the
+  !! order of two nearly equal heads changes. The flow-based upstream cell
+  !! is selected from the sign of the total flow, hm - hn + gbuy, which keeps
+  !! the product of flow and upstream saturation continuous. Both are
+  !! evaluated in the orientation lower node to higher node so that they
+  !! are the same for both rows of the connection.
+  !<
+  subroutine upstream_cells(this, n, m, icon, hn, hm, iuph, iupf, gbuy)
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n
+    integer(I4B), intent(in) :: m
+    integer(I4B), intent(in) :: icon
+    real(DP), intent(in) :: hn
+    real(DP), intent(in) :: hm
+    integer(I4B), intent(out) :: iuph !< upstream node from the head difference
+    integer(I4B), intent(out) :: iupf !< upstream node from the total flow
+    real(DP), intent(out) :: gbuy !< buoyancy flow from higher into lower node, per unit conductance
+    ! -- local
+    integer(I4B) :: nlo, nhi
+    real(DP) :: hlo, hhi
+    !
+    if (n < m) then
+      nlo = n
+      nhi = m
+      hlo = hn
+      hhi = hm
+    else
+      nlo = m
+      nhi = n
+      hlo = hm
+      hhi = hn
+    end if
+    iuph = nhi
+    if (hlo > hhi) iuph = nlo
+    !
+    ! -- in the hydraulic head formulation the total flow is proportional to
+    !    the head difference when the densities are equal, so both
+    !    selections agree (not so in the equivalent freshwater head
+    !    formulation, where the buoyancy term depends on the elevations)
+    if (this%iform /= 0 .and. this%dense(nlo) == this%dense(nhi)) then
+      gbuy = (this%dense(nlo) / this%denseref - DONE) * (hhi - hlo)
+      iupf = iuph
+      return
+    end if
+    gbuy = this%calc_gbuy(nlo, nhi, icon, hlo, hhi)
+    iupf = nhi
+    if (hlo > hhi + gbuy) iupf = nlo
+  end subroutine upstream_cells
+
+  !> @brief Correction to the npf conductance of a horizontal connection
+  !!
+  !! With the Newton formulation npf scales the saturated conductance by the
+  !! saturation of the cell with the higher head. Return the conductance to
+  !! add so that the npf flow uses the flow-based upstream cell instead;
+  !! zero where the two upstream cells agree.
+  !<
+  function npf_cond_correction(this, n, m, ipos, hnew) result(dcond)
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n
+    integer(I4B), intent(in) :: m
+    integer(I4B), intent(in) :: ipos
+    real(DP), intent(in), dimension(:) :: hnew
+    ! -- return
+    real(DP) :: dcond
+    ! -- local
+    integer(I4B) :: isympos, iposu, iuph, iupf
+    real(DP) :: gbuy, satn, satm
+    !
+    dcond = DZERO
+    if (this%npf%inewton == 0) return
+    isympos = this%dis%con%jas(ipos)
+    if (this%dis%con%ihc(isympos) == 0) return
+    if (this%ibound(n) == 0 .or. this%ibound(m) == 0) return
+    if (this%npf%icelltype(n) == 0 .and. this%npf%icelltype(m) == 0) return
+    !
+    ! -- only where npf calculated the default conductance
+    iposu = ipos
+    if (m < n) iposu = this%dis%con%isym(ipos)
+    if (this%dis%con%mask(iposu) == 0) return
+    if (this%npf%iformulation(iposu) /= DEFAULT_FLOW) return
+    !
+    call this%upstream_cells(n, m, ipos, hnew(n), hnew(m), iuph, iupf, gbuy)
+    if (iupf /= iuph) then
+      call this%npf_sats(n, m, hnew(n), hnew(m), satn, satm)
+      if (iupf == n) then
+        dcond = this%npf%condsat(isympos) * (satn - satm)
+      else
+        dcond = this%npf%condsat(isympos) * (satm - satn)
+      end if
+    end if
+  end function npf_cond_correction
+
+  !> @brief Buoyancy flow per unit conductance for this connection
+  !!
+  !! Returns the buoyancy part of the flow from m into n divided by the
+  !! conductance, so that the total flow is cond * (hm - hn + gbuy). It is
+  !! zero when the densities of both cells equal the reference density.
+  !<
+  function calc_gbuy(this, n, m, icon, hn, hm) result(gbuy)
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n
+    integer(I4B), intent(in) :: m
+    integer(I4B), intent(in) :: icon
+    real(DP), intent(in) :: hn
+    real(DP), intent(in) :: hm
+    ! -- return
+    real(DP) :: gbuy
+    ! -- local
+    real(DP) :: cl1, cl2, wt, elevn, elevm, elevnm
+    real(DP) :: rhonormn, rhonormm, rhoterm
+    real(DP) :: tp, bt
+    !
+    ! -- distance weight
+    if (m > n) then
+      cl1 = this%dis%con%cl1(this%dis%con%jas(icon))
+      cl2 = this%dis%con%cl2(this%dis%con%jas(icon))
+    else
+      cl1 = this%dis%con%cl2(this%dis%con%jas(icon))
+      cl2 = this%dis%con%cl1(this%dis%con%jas(icon))
+    end if
+    wt = cl1 / (cl1 + cl2)
+    rhonormn = this%dense(n) / this%denseref
+    rhonormm = this%dense(m) / this%denseref
+    rhoterm = wt * rhonormn + (DONE - wt) * rhonormm
+    !
+    if (this%iform == 0) then
+      ! -- equivalent freshwater head formulation, as in calcbuy
+      if (this%ireadelev == 0) then
+        tp = this%dis%top(n)
+        bt = this%dis%bot(n)
+        elevn = bt + DHALF * this%npf%sat(n) * (tp - bt)
+        tp = this%dis%top(m)
+        bt = this%dis%bot(m)
+        elevm = bt + DHALF * this%npf%sat(m) * (tp - bt)
+      else
+        elevn = this%elev(n)
+        elevm = this%elev(m)
+      end if
+      gbuy = (rhoterm - DONE) * (elevm - elevn)
+    else
+      ! -- hydraulic head formulation, as in calchhterms
+      call this%hh_weight_elev(n, m, icon, wt, elevn, elevm)
+      rhoterm = wt * rhonormn + (DONE - wt) * rhonormm
+      elevnm = (DONE - wt) * elevn + wt * elevm
+      gbuy = (rhoterm - DONE) * (hm - hn) + &
+             (rhonormm - rhonormn) * ((DONE - wt) * hn + wt * hm - elevnm)
+    end if
+  end function calc_gbuy
+
+  !> @brief Elevations and density weight for the hydraulic head formulation
+  !!
+  !! For a vertical connection, the average density is weighted by the
+  !! distances from the cell elevations to the shared face. For full cells
+  !! these are the half thicknesses, CL1 and CL2. The elevation of a partially
+  !! saturated convertible cell is the center of its saturated thickness, so
+  !! its distance to the face is half the saturated thickness, and the weight
+  !! is recalculated with it; with CL1 and CL2 a fluid at rest would flow
+  !! across the connection. In general the weight is recalculated so that the
+  !! change in density stays where CL1 and CL2 place it for full cells.
+  !! Across a pass-through (IDOMAIN -1) cell of nonzero thickness this keeps
+  !! the full-cell treatment of the gap between the two cells; whether that
+  !! treatment is appropriate is an open question, because the fluid in the
+  !! gap has no defined density. Horizontal connections keep the CL1 and CL2
+  !! weight.
+  !<
+  subroutine hh_weight_elev(this, n, m, icon, wt, elevn, elevm)
+    ! -- dummy
+    class(GwfBuyType) :: this
+    integer(I4B), intent(in) :: n
+    integer(I4B), intent(in) :: m
+    integer(I4B), intent(in) :: icon
+    real(DP), intent(inout) :: wt !< weight of the density of n, from CL1 and CL2 on input
+    real(DP), intent(out) :: elevn !< elevation of n
+    real(DP), intent(out) :: elevm !< elevation of m
+    ! -- local
+    real(DP) :: zcn, zcm, zswitch
+    !
+    elevn = this%elev(n)
+    elevm = this%elev(m)
+    if (this%dis%con%ihc(this%dis%con%jas(icon)) /= 0) return
+    !
+    ! -- elevation of the change in density for full cells
+    zcn = DHALF * (this%dis%top(n) + this%dis%bot(n))
+    zcm = DHALF * (this%dis%top(m) + this%dis%bot(m))
+    if (elevn == zcn .and. elevm == zcm) return
+    if (elevn == elevm) return
+    zswitch = zcn - wt * (zcn - zcm)
+    !
+    ! -- weight that keeps it there with the actual cell elevations. On DIS
+    !    and DISV grids it is always between 0 and 1. With DISU connection
+    !    lengths shorter than half the cell thickness, the change in density
+    !    can lie inside a partially saturated cell, above its elevation; the
+    !    weight is then limited to 0.
+    wt = (elevn - zswitch) / (elevn - elevm)
+    wt = min(max(wt, DZERO), DONE)
+  end subroutine hh_weight_elev
 
   !> @brief calculate fluid density from concentration
   !<
@@ -1374,7 +1742,7 @@ contains
     end do
   end subroutine allocate_arrays
 
-  !> @ brief Source input options
+  !> @brief Source input options
   !<
   subroutine source_options(this)
     ! -- modules
@@ -1419,7 +1787,7 @@ contains
     call this%log_options(found, densityfile)
   end subroutine source_options
 
-  !> @ brief log input options
+  !> @brief log input options
   !<
   subroutine log_options(this, found, densityfile)
     ! -- modules

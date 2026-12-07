@@ -9,6 +9,7 @@ module GweEstInputModule
   public gwe_est_block_definitions
   public GweEstParamFoundType
   public gwe_est_multi_package
+  public gwe_est_is_advanced
   public gwe_est_subpackages
 
   type GweEstParamFoundType
@@ -18,6 +19,7 @@ module GweEstInputModule
     logical :: rhow = .false.
     logical :: cpw = .false.
     logical :: latheatvap = .false.
+    logical :: export_nc = .false.
     logical :: time_scheme = .false.
     logical :: porosity = .false.
     logical :: decay_water = .false.
@@ -27,6 +29,7 @@ module GweEstInputModule
   end type GweEstParamFoundType
 
   logical :: gwe_est_multi_package = .false.
+  logical :: gwe_est_is_advanced = .false.
 
   character(len=16), parameter :: &
     gwe_est_subpackages(*) = &
@@ -148,6 +151,25 @@ module GweEstInputModule
     .false. & ! timeseries
     )
 
+  type(InputParamDefinitionType), parameter :: &
+    gweest_export_nc = InputParamDefinitionType &
+    ( &
+    'GWE', & ! component
+    'EST', & ! subcomponent
+    'OPTIONS', & ! block
+    'EXPORT_ARRAY_NETCDF', & ! tag name
+    'EXPORT_NC', & ! fortran variable
+    'KEYWORD', & ! type
+    '', & ! shape
+    'export array variables to netcdf output files.', & ! longname
+    .false., & ! required
+    .false., & ! developmode
+    .false., & ! multi-record
+    .false., & ! preserve case
+    .false., & ! layered
+    .false. & ! timeseries
+    )
+    
   type(InputParamDefinitionType), parameter :: &
     gweest_time_scheme = InputParamDefinitionType &
     ( &
@@ -271,6 +293,7 @@ module GweEstInputModule
     gweest_rhow, &
     gweest_cpw, &
     gweest_latheatvap, &
+    gweest_export_nc, &
     gweest_time_scheme, &
     gweest_porosity, &
     gweest_decay_water, &

@@ -9,6 +9,7 @@ module GwfCsubInputModule
   public gwf_csub_block_definitions
   public GwfCsubParamFoundType
   public gwf_csub_multi_package
+  public gwf_csub_is_advanced
   public gwf_csub_subpackages
 
   type GwfCsubParamFoundType
@@ -64,6 +65,7 @@ module GwfCsubInputModule
     logical :: obs_filerecord = .false.
     logical :: obs6 = .false.
     logical :: obs6_filename = .false.
+    logical :: export_nc = .false.
     logical :: ninterbeds = .false.
     logical :: maxbound = .false.
     logical :: cg_ske_cr = .false.
@@ -87,6 +89,7 @@ module GwfCsubInputModule
   end type GwfCsubParamFoundType
 
   logical :: gwf_csub_multi_package = .false.
+  logical :: gwf_csub_is_advanced = .false.
 
   character(len=16), parameter :: &
     gwf_csub_subpackages(*) = &
@@ -1094,6 +1097,25 @@ module GwfCsubInputModule
     )
 
   type(InputParamDefinitionType), parameter :: &
+    gwfcsub_export_nc = InputParamDefinitionType &
+    ( &
+    'GWF', & ! component
+    'CSUB', & ! subcomponent
+    'OPTIONS', & ! block
+    'EXPORT_ARRAY_NETCDF', & ! tag name
+    'EXPORT_NC', & ! fortran variable
+    'KEYWORD', & ! type
+    '', & ! shape
+    'export array variables to netcdf output files.', & ! longname
+    .false., & ! required
+    .false., & ! developmode
+    .false., & ! multi-record
+    .false., & ! preserve case
+    .false., & ! layered
+    .false. & ! timeseries
+    )
+
+  type(InputParamDefinitionType), parameter :: &
     gwfcsub_ninterbeds = InputParamDefinitionType &
     ( &
     'GWF', & ! component
@@ -1528,6 +1550,7 @@ module GwfCsubInputModule
     gwfcsub_obs_filerecord, &
     gwfcsub_obs6, &
     gwfcsub_obs6_filename, &
+    gwfcsub_export_nc, &
     gwfcsub_ninterbeds, &
     gwfcsub_maxbound, &
     gwfcsub_cg_ske_cr, &

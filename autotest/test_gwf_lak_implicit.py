@@ -19,6 +19,11 @@ The cases focus on the dry-lake handling:
                   lakebotfill scenario), exercising the lakebed seepage coupling
                   for both connection types.
 
+Tests of a vertical connection whose cell goes dry under the standard
+formulation check that the connection, moved to the active cell below, is
+coupled on that cell and matches the legacy solver, also for a constant-stage
+lake, and that a connection over a column with no active cell exchanges no water.
+
 A separate test ("perched") covers a steady-state lake completely disconnected
 from the aquifer: holding the connected-cell head at the lake bottom keeps the
 perched leakage on the lake-stage diagonal, so the implicit formulation
@@ -31,6 +36,7 @@ its budget reporting (lak_cq) against silently disagreeing.
 
 import os
 import re
+from functools import partial
 
 import flopy
 import numpy as np
@@ -40,16 +46,13 @@ from framework import TestFramework
 cases = ["drylake", "drain", "fill"]
 
 
-def _write_implicit(test, builder, force_fallback=False):
+def _write_implicit(test, builder):
     # build and write the implicit simulation in the test workspace, enabling
-    # the IMPLICIT option (and optionally the forced substitution fallback)
+    # the IMPLICIT option
     sim, name = builder(str(test.workspace), test.targets["mf6"])
     _set_implicit(sim, name)
     sim.write_simulation(silent=True)
-    lak_file = str(test.workspace / f"{name}.lak")
-    _assert_implicit_written(lak_file)
-    if force_fallback:
-        _enable_dev_fallback(lak_file)
+    _assert_implicit_written(str(test.workspace / f"{name}.lak"))
     return sim, name
 
 
@@ -119,23 +122,6 @@ def _assert_implicit_written(lak_file):
     assert "IMPLICIT" in open(lak_file).read().upper(), (
         f"IMPLICIT was not written to {os.path.basename(lak_file)}; run update-flopy"
     )
-
-
-def _enable_dev_fallback(lak_file):
-    # add the hidden DEV_FORCE_FALLBACK option to the LAK OPTIONS block, which
-    # routes every active lake through the substitution fallback path. It is a
-    # development-only option that flopy does not expose, so unlike IMPLICIT it
-    # is written directly to the input file.
-    lines = open(lak_file).read().splitlines()
-    out = []
-    done = False
-    for ln in lines:
-        out.append(ln)
-        if ln.strip().lower() == "begin options" and not done:
-            out.append("  DEV_FORCE_FALLBACK")
-            done = True
-    assert done, f"could not find OPTIONS block in {lak_file}"
-    open(lak_file, "w").write("\n".join(out) + "\n")
 
 
 def _make_connectionless(lak_file):
@@ -494,8 +480,8 @@ def _build_weak(ws, exe):
     # and no outlet. The water table (CHD) is held below the lakebed, so the lake
     # sheds its inflow only by downward leakage; with the small leakance the stage
     # must rise far to drive that leakage. This is the weakly connected regime the
-    # substitution fallback exists for, so it is used to exercise the fallback
-    # assembly (DEV_FORCE_FALLBACK) against the legacy formulation.
+    # legacy substitution solve exists for, so it is used to exercise that
+    # assembly (DEV_FORCE_LEGACY) against the legacy formulation.
     name = "lk"
     nlay, nrow, ncol = 1, 15, 15
     delr = delc = 100.0
@@ -936,6 +922,48 @@ def _stages(ws, name):
     return sf.get_data().flatten()
 
 
+def _build_twolake_mvr(ws, exe):
+    # the two-lake outlet model with the outlet discharging to the mover
+    # (lakeout = -1) rather than routing lake to lake, and a mover returning the
+    # flow to the lower lake. The lake package budget is saved so the mover
+    # provider and external outflow terms can be compared directly.
+    sim, name = _build_twolake(ws, exe)
+    gwf = sim.get_model(name)
+    lak = next(p for p in gwf.packagelist if p.package_type.lower() == "lak")
+    lak.mover = True
+    lak.save_flows = True
+    lak.budget_filerecord = f"{name}.lak.bud"
+    lak.outlets = [[0, 0, -1, "MANNING", 1.0, 10.0, 0.03, 1.0e-3]]
+    flopy.mf6.ModflowGwfmvr(
+        gwf,
+        maxmvr=1,
+        maxpackages=1,
+        packages=[("LAK_0",)],
+        perioddata={0: [["LAK_0", 0, "LAK_0", 1, "FACTOR", 1.0]]},
+        pname="MVR-1",
+    )
+    # the package budget is only written when the model saves budgets
+    flopy.mf6.ModflowGwfoc(
+        gwf,
+        head_filerecord=f"{name}.hds",
+        budget_filerecord=f"{name}.cbc",
+        saverecord=[("HEAD", "LAST"), ("BUDGET", "LAST")],
+    )
+    return sim, name
+
+
+def _lak_flows(ws, name, text):
+    bud = flopy.utils.CellBudgetFile(
+        os.path.join(ws, f"{name}.lak.bud"), precision="double"
+    )
+    names = [
+        (r.decode() if isinstance(r, bytes) else r).strip()
+        for r in bud.get_unique_record_names()
+    ]
+    assert text in names, f"{text} not in {names}"
+    return np.array([r["q"] for r in bud.get_data(text=text)[-1]])
+
+
 def test_two_lakes_outlet(function_tmpdir, targets):
     # two lakes joined by a lake-to-lake outlet (simoutrate routing). The
     # implicit formulation must converge, route the outlet flow, match the legacy
@@ -958,8 +986,8 @@ def _build_multiperiod(ws, exe):
     # a lake over two stress periods: a steady-state period followed by a
     # transient period in which the rainfall jumps, driving a transient
     # lake-stage rise. Exercises the implicit assembly across multiple stress
-    # periods and time steps, and the per-time-step reset of the substitution
-    # fallback flags (ifallback is cleared at the start of each time step), which
+    # periods and time steps, and the per-time-step reset of the legacy-solve
+    # flags (ilegacy is cleared at the start of each time step), which
     # the single-period cases never reach.
     name = "lk"
     nlay, nrow, ncol = 1, 11, 11
@@ -1027,7 +1055,7 @@ def _build_multiperiod(ws, exe):
 
 def test_multiperiod_ss_to_transient(function_tmpdir, targets):
     # the implicit formulation must assemble and converge across multiple stress
-    # periods (steady-state then transient), reset its fallback flags each time
+    # periods (steady-state then transient), reset its legacy-solve flags each time
     # step, and match the legacy substitution solver, with the budget closing.
     def build(test):
         sim_i, _ = _write_implicit(test, _build_multiperiod)
@@ -1285,103 +1313,182 @@ def test_requires_bicgstab(function_tmpdir, targets):
     _framework(function_tmpdir, targets, build, check, compare=None, xfail=True).run()
 
 
-def test_connectionless_lake_errors(function_tmpdir, targets):
-    # a lake with no groundwater connections cannot be solved as a matrix
-    # unknown (its lake row would have no off-diagonal coupling and a singular
-    # diagonal), so the IMPLICIT option must terminate with an informative error
-    # rather than producing a meaningless stage.
+def test_buy_errors(function_tmpdir, targets):
+    # the IMPLICIT formulation does not include the BUY density terms, so a LAK
+    # package with the IMPLICIT option must terminate with an error when BUY is
+    # active rather than silently ignoring density
     def build(test):
-        sim_i, _ = _write_implicit(test, _build_drylake)
-        _make_connectionless(str(test.workspace / "lk.lak"))
+        sim_i, name = _write_implicit(test, _build_confined)
+        gwf = sim_i.get_model(name)
+        pd = [(0, 0.7, 0.0, "gwt", "concentration")]
+        flopy.mf6.ModflowGwfbuy(gwf, packagedata=pd, denseref=1000.0)
+        sim_i.write_simulation(silent=True)
         return sim_i
 
     def check(test):
-        msg = (test.workspace / "mfsim.lst").read_text().lower()
-        assert "has no connections" in msg, msg
-        assert "implicit" in msg, msg
+        msg = (test.workspace / "mfsim.lst").read_text().upper()
+        assert "IMPLICIT" in msg and "BUY" in msg and "DENSITY" in msg, msg
 
     _framework(function_tmpdir, targets, build, check, compare=None, xfail=True).run()
 
 
-@pytest.mark.developmode
-def test_two_lakes_outlet_fallback(function_tmpdir, targets):
-    # the two-lake outlet model with every lake forced onto the substitution
-    # fallback (DEV_FORCE_FALLBACK). The fallback path handles the lake-to-lake
-    # outlet routing (it zeroes and recomputes simoutrate before assembling the
-    # fallback lakes), so it must reproduce the legacy result exactly. The strict
-    # 1e-6 agreement is checked here rather than through the framework's looser
-    # head comparison.
+def test_connectionless_lake(function_tmpdir, targets):
+    # a connectionless lake with a table dries to its table bottom when
+    # evaporation exceeds rainfall, with both formulations.
     def build(test):
-        sim_f, _ = _write_implicit(test, _build_twolake, force_fallback=True)
-        return sim_f, None
+        sim_i, _ = _write_implicit(test, _build_drylake)
+        _make_connectionless(str(test.workspace / "lk.lak"))
+        sim_l = _write_legacy(test, _build_drylake)
+        _make_connectionless(str(test.workspace / "mf6" / "lk.lak"))
+        return sim_i, sim_l
 
     def check(test):
-        ws_f = str(test.workspace)
-        _assert_budget_closes(ws_f, "lk")
+        for ws in (test.workspace, test.workspace / "mf6"):
+            stage = flopy.utils.HeadFile(ws / "lk.lak.stage", text="STAGE")
+            assert stage.get_data().ravel()[0] == -1.0e30, f"lake not dry in {ws}"
 
-        ws_l = test.workspace / "mf6"
-        ws_l.mkdir(exist_ok=True)
-        sim_l, _ = _build_twolake(str(ws_l), test.targets["mf6"])
-        sim_l.write_simulation(silent=True)
-        assert _run(sim_l), "legacy solver failed for the two-lake outlet model"
-
-        sl = _stages(str(ws_l), "lk")
-        sf = _stages(ws_f, "lk")
-        assert np.allclose(sl, sf, atol=1e-6), f"fallback stage mismatch: {sl} vs {sf}"
-        hl = _heads(str(ws_l), "lk")
-        hf = _heads(ws_f, "lk")
-        assert float(np.nanmax(np.abs(hl - hf))) < 1e-6, "fallback head mismatch"
-
-    _framework(function_tmpdir, targets, build, check, compare=None).run()
+    _framework(function_tmpdir, targets, build, check).run()
 
 
-@pytest.mark.developmode
-def test_fallback_matches_legacy(function_tmpdir, targets):
-    # a weakly connected lake solved three ways, all of which must agree:
-    #   1. the legacy substitution solver,
-    #   2. the IMPLICIT formulation, and
-    #   3. the IMPLICIT formulation with every lake forced onto the substitution
-    #      fallback (DEV_FORCE_FALLBACK).
-    # case 3 routes the lake through the fallback assembly in lak_fc_implicit
-    # (solve the stage by substitution, then assemble it like a constant-stage
-    # lake), which must reproduce the legacy result. A small synthetic model does
-    # not stall the implicit solver on its own, so the fallback path is forced
-    # here to give a deterministic regression test of that assembly. The strict
-    # 1e-6 three-way agreement is checked here rather than through the framework's
-    # looser head comparison.
+def _build_dry_below(ws, exe, variant="moved"):
+    # a lake vertically connected to a convertible cell that goes dry under the
+    # standard (non-Newton) formulation, so the connection moves to the active
+    # cell below (lak_cf). Rainfall keeps the lake wet, and its leakage passes
+    # through the lower layer to constant heads at the edges.
+    #   constant : the lake is held at its starting stage; the connected cell
+    #              starts dry, since the held stage would keep it wet
+    #   alldry   : both cells below the lake start dry, so no active cell is
+    #              left in the column; transient, so the rainfall is stored
+    name = "lk"
+    sim = flopy.mf6.MFSimulation(sim_name=name, sim_ws=ws, exe_name=exe)
+    if variant == "alldry":
+        flopy.mf6.ModflowTdis(sim, perioddata=[(10.0, 1, 1.0)])
+    else:
+        flopy.mf6.ModflowTdis(sim)
+    flopy.mf6.ModflowIms(
+        sim,
+        print_option="SUMMARY",
+        outer_dvclose=1e-6,
+        outer_maximum=200,
+        inner_dvclose=1e-8,
+        inner_maximum=100,
+        linear_acceleration="BICGSTAB",
+    )
+    gwf = flopy.mf6.ModflowGwf(sim, modelname=name)
+    idomain = np.ones((3, 1, 3), dtype=int)
+    idomain[0, 0, 1] = 0
+    flopy.mf6.ModflowGwfdis(
+        gwf,
+        nlay=3,
+        nrow=1,
+        ncol=3,
+        delr=100.0,
+        delc=100.0,
+        top=10.0,
+        botm=[9.0, 5.0, 0.0],
+        idomain=idomain,
+    )
+    flopy.mf6.ModflowGwfnpf(gwf, icelltype=1, k=10.0)
+    strt = np.full((3, 1, 3), 8.0)
+    if variant == "constant":
+        strt[1, 0, 1] = 4.0
+    if variant == "alldry":
+        strt[1, 0, 1] = 4.0
+        strt[2, 0, 1] = -1.0
+        flopy.mf6.ModflowGwfsto(gwf, iconvert=1, ss=1e-5, sy=0.1, transient={0: True})
+    flopy.mf6.ModflowGwfic(gwf, strt=strt)
+    flopy.mf6.ModflowGwfchd(
+        gwf, stress_period_data=[[(2, 0, 0), 3.0], [(2, 0, 2), 3.0]]
+    )
+    perioddata = [[0, "RAINFALL", 0.01]]
+    if variant == "constant":
+        perioddata = [[0, "STATUS", "CONSTANT"], [0, "STAGE", 9.5]]
+    flopy.mf6.ModflowGwflak(
+        gwf,
+        print_stage=True,
+        save_flows=True,
+        stage_filerecord=f"{name}.lak.stage",
+        budget_filerecord=f"{name}.lak.bud",
+        nlakes=1,
+        noutlets=0,
+        packagedata=[[0, 9.5, 1]],
+        connectiondata=[[0, 0, (1, 0, 1), "VERTICAL", 0.1, 0.0, 0.0, 0.0, 0.0]],
+        perioddata=perioddata,
+    )
+    flopy.mf6.ModflowGwfoc(
+        gwf,
+        head_filerecord=f"{name}.hds",
+        budget_filerecord=f"{name}.cbc",
+        saverecord=[("HEAD", "LAST"), ("BUDGET", "LAST")],
+    )
+    return sim, name
+
+
+def test_connection_moves_below_dry_cell(function_tmpdir, targets):
+    # the cell a vertical connection was coupled to goes dry, so the connection
+    # moves to the cell below, which has no matrix entries with the lake. The
+    # implicit formulation must couple the moved connection on the lower cell's
+    # diagonal, not at the dry cell's positions, and match the legacy solver:
+    # the lower cell stays active and the rainfall leaks to the aquifer.
     def build(test):
-        sim_i, _ = _write_implicit(test, _build_weak)
-        return sim_i, None
+        sim_i, _ = _write_implicit(test, _build_dry_below)
+        return sim_i, _write_legacy(test, _build_dry_below)
 
     def check(test):
-        ws_i = str(test.workspace)
-        _assert_budget_closes(ws_i, "lk")
+        ws = str(test.workspace)
+        _assert_budget_closes(ws, "lk")
+        head = _heads(ws, "lk")
+        assert head[1, 0, 1] < -1e29, "the connected cell did not go dry"
+        assert head[2, 0, 1] > 3.0, "the cell below the dry cell went dry"
+        # all of the rainfall (0.01 m/d over 1e4 m2) leaks to the aquifer
+        qgwf = _lak_flows(ws, "lk", "GWF").sum()
+        assert np.isclose(qgwf, -100.0, rtol=1e-6), f"lake-aquifer flow {qgwf}"
 
-        # legacy substitution reference
-        ws_l = test.workspace / "mf6"
-        ws_l.mkdir(exist_ok=True)
-        sim_l, _ = _build_weak(str(ws_l), test.targets["mf6"])
-        sim_l.write_simulation(silent=True)
-        assert _run(sim_l), "legacy solver failed for the weak lake"
+    _framework(function_tmpdir, targets, build, check).run()
 
-        # IMPLICIT with every lake forced onto the substitution fallback
-        ws_fb = test.workspace / "fallback"
-        ws_fb.mkdir(exist_ok=True)
-        sim_f, _ = _build_weak(str(ws_fb), test.targets["mf6"])
-        _set_implicit(sim_f, "lk")
-        sim_f.write_simulation(silent=True)
-        _assert_implicit_written(str(ws_fb / "lk.lak"))
-        _enable_dev_fallback(str(ws_fb / "lk.lak"))
-        assert _run(sim_f), "IMPLICIT with forced fallback failed for the weak lake"
-        _assert_budget_closes(str(ws_fb), "lk")
 
-        hl = _heads(str(ws_l), "lk")
-        sl = _stage(str(ws_l), "lk")
-        for label, ws in (("implicit", ws_i), ("fallback", str(ws_fb))):
-            hx = _heads(ws, "lk")
-            maxdiff = float(np.nanmax(np.abs(hl - hx)))
-            assert maxdiff < 1e-6, f"{label} head mismatch vs legacy: {maxdiff}"
-            sx = _stage(ws, "lk")
-            assert abs(sl - sx) < 1e-6, f"{label} stage mismatch: {sl} vs {sx}"
+def test_constant_stage_moved_connection(function_tmpdir, targets):
+    # a constant-stage lake whose connection moves below a dry cell: the
+    # exchange must be applied to the cell below and match the legacy solver
+    def build(test):
+        builder = partial(_build_dry_below, variant="constant")
+        sim_i, _ = _write_implicit(test, builder)
+        return sim_i, _write_legacy(test, builder)
 
-    _framework(function_tmpdir, targets, build, check, compare=None).run()
+    def check(test):
+        ws = str(test.workspace)
+        _assert_budget_closes(ws, "lk")
+        head = _heads(ws, "lk")
+        assert head[1, 0, 1] < -1e29, "the connected cell did not go dry"
+        assert head[2, 0, 1] > 3.0, "the cell below the dry cell went dry"
+        assert abs(_stage(ws, "lk") - 9.5) < 1e-6, "stage not held constant"
+        qgwf = _lak_flows(ws, "lk", "GWF").sum()
+        qlegacy = _lak_flows(os.path.join(ws, "mf6"), "lk", "GWF").sum()
+        assert qgwf < 0.0, f"no leakage from the lake: {qgwf}"
+        assert np.isclose(qgwf, qlegacy, rtol=1e-6), f"{qgwf} != {qlegacy}"
+
+    _framework(function_tmpdir, targets, build, check).run()
+
+
+def test_connection_over_dry_column(function_tmpdir, targets):
+    # every cell below the lake is dry, so the connection moves to the bottom
+    # cell of the column, which is also dry: the lake exchanges no water with
+    # the aquifer and stores the rainfall, as with the legacy solver
+    def build(test):
+        builder = partial(_build_dry_below, variant="alldry")
+        sim_i, _ = _write_implicit(test, builder)
+        return sim_i, _write_legacy(test, builder)
+
+    def check(test):
+        ws = str(test.workspace)
+        _assert_budget_closes(ws, "lk")
+        head = _heads(ws, "lk")
+        assert head[1, 0, 1] < -1e29, "the connected cell is not dry"
+        assert head[2, 0, 1] < -1e29, "the cell below the lake is not dry"
+        qgwf = _lak_flows(ws, "lk", "GWF")
+        assert np.all(qgwf == 0.0), f"lake-aquifer flow over a dry column {qgwf}"
+        # 0.01 m/d of rainfall for 10 days on the lake
+        stage = _stage(ws, "lk")
+        assert np.isclose(stage, 9.6, rtol=1e-8), f"stage {stage}"
+
+    _framework(function_tmpdir, targets, build, check).run()

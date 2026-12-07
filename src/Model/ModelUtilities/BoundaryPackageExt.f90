@@ -9,7 +9,9 @@
 module BndExtModule
 
   use KindModule, only: DP, LGP, I4B
-  use ConstantsModule, only: LENMEMPATH, LENBOUNDNAME, LENAUXNAME, LINELENGTH
+  use ConstantsModule, only: LENMEMPATH, LENBOUNDNAME, LENAUXNAME, LINELENGTH, &
+                             DZERO, DNODATA
+  use CharacterStringModule, only: CharacterStringType
   use ObsModule, only: obs_cr
   use SimVariablesModule, only: errmsg
   use SimModule, only: store_error, count_errors, store_error_filename
@@ -21,7 +23,7 @@ module BndExtModule
   private
   public :: BndExtType
 
-  !> @ brief BndExtType
+  !> @brief BndExtType
   !!
   !!  Generic extended boundary package type.  This derived type can be
   !!  overridden to define concrete boundary package types that source
@@ -33,18 +35,27 @@ module BndExtModule
     integer(I4B), pointer :: iper
     logical(LGP), pointer :: readarraygrid
     logical(LGP), pointer :: readasarrays
-    ! -- arrays
+    logical(LGP), pointer :: ts_active !< .true. if TS6 files are configured in OPTIONS
+    ! -- list/layerarray/gridarray package arrays
     integer(I4B), dimension(:, :), pointer, contiguous :: cellid => null() !< input user cellid list
     integer(I4B), dimension(:), pointer, contiguous :: nodeulist => null() !< input user nodelist
+    ! -- advanced package arrays
+    integer(I4B), dimension(:), pointer, contiguous :: pkg_ifno => null() !< advanced feature index
+    real(DP), dimension(:, :), pointer, contiguous :: featureauxvar => null() !< advanced per-feature AUX array
   contains
     procedure :: bnd_df => bndext_df
+    procedure :: bnd_ad => bndext_ad
     procedure :: bnd_rp => bndext_rp
+    procedure :: bnd_rp_log => bndext_rp_log
+    procedure :: validate_ifno
+    procedure :: report_ifno_coverage
     procedure :: bnd_da => bndext_da
     procedure :: allocate_scalars => bndext_allocate_scalars
     procedure :: allocate_arrays => bndext_allocate_arrays
+    procedure :: allocate_featureauxvar
     procedure :: source_options
-    procedure :: source_dimensions
     procedure :: log_options
+    procedure :: source_dimensions
     procedure :: cellid_to_nlist
     procedure :: nodeu_to_nlist
     procedure :: layarr_to_nlist
@@ -52,10 +63,9 @@ module BndExtModule
     procedure :: check_cellid
     procedure :: write_lstfile
     procedure :: bound_value
-    procedure :: bnd_rp_log => bndext_rp_log
   end type BndExtType
 
-  !> @ brief BndExtFoundType
+  !> @brief BndExtFoundType
   !!
   !!  This type is used to simplify the tracking of common parameters
   !!  that are sourced from the input context.
@@ -74,7 +84,7 @@ module BndExtModule
 
 contains
 
-  !> @ brief Define boundary package options and dimensions
+  !> @brief Define boundary package options and dimensions
     !!
     !!  Define base boundary package options and dimensions for
     !!  a model boundary package.
@@ -83,6 +93,7 @@ contains
   subroutine bndext_df(this, neq, dis)
     ! -- modules
     use BaseDisModule, only: DisBaseType
+    use MemoryManagerModule, only: get_isize
     use TimeArraySeriesManagerModule, only: TimeArraySeriesManagerType, &
                                             tasmanager_cr
     use TimeSeriesManagerModule, only: TimeSeriesManagerType, tsmanager_cr
@@ -90,6 +101,12 @@ contains
     class(BndExtType), intent(inout) :: this !< BndExtType object
     integer(I4B), intent(inout) :: neq !< number of equations
     class(DisBaseType), pointer :: dis !< discretization object
+    ! -- local
+    integer(I4B) :: isize
+    ! -- formats
+    character(len=*), parameter :: fmtpkghdr = &
+      &"(1X,/1X,a,' -- ',a,' PACKAGE, VERSION 8, 2/22/2014',&
+      &' INPUT READ FROM MEMPATH: ',a)"
     !
     ! -- set pointer to dis object for the model
     this%dis => dis
@@ -103,13 +120,15 @@ contains
     call obs_cr(this%obs, this%inobspkg)
     !
     ! -- Write information to model list file
-    write (this%iout, 1) trim(this%filtyp), trim(adjustl(this%text)), &
+    write (this%iout, fmtpkghdr) trim(this%filtyp), trim(adjustl(this%text)), &
       this%input_mempath
-1   format(1X, /1X, a, ' -- ', a, ' PACKAGE, VERSION 8, 2/22/2014', &
-           ' INPUT READ FROM MEMPATH: ', a)
     !
     ! -- source options
     call this%source_options()
+    !
+    ! -- detect TS6 files; used by subclass _ad to bypass per-timestep re-dispatch
+    call get_isize('TS6_FILENAME', this%input_mempath, isize)
+    if (isize > 0) this%ts_active = .true.
     !
     ! -- Define time series managers
     call this%tsmanager%tsmanager_df()
@@ -136,6 +155,19 @@ contains
     !    when PRINT_INPUT option is used.
     call this%define_listlabel()
   end subroutine bndext_df
+
+  !> @brief Advance the package one time step
+  !!
+  !! Does not call this%TsManager%ad()/this%TasManager%ad() -- those
+  !! managers are unused by this type (see bndext_df).
+  !<
+  subroutine bndext_ad(this)
+    ! -- dummy
+    class(BndExtType) :: this
+    !
+    ! -- advance observations
+    call this%obs%obs_ad()
+  end subroutine bndext_ad
 
   subroutine bndext_rp(this)
     ! -- modules
@@ -181,12 +213,77 @@ contains
     ! -- dummy
     class(BndExtType), intent(inout) :: this
     !
-    if (this%iprpak /= 0) then
+    if (this%iprpak /= 0 .and. this%isadvpak == 0) then
       call this%write_lstfile()
     end if
   end subroutine bndext_rp_log
 
-  !> @ brief Deallocate package memory
+  !> @brief Validate a list-input row's IFNO and update the per-feature
+  !!  coverage counter
+  !!
+  !! Returns the validated feature index, or 0 if out of range (an error is
+  !! logged; the caller should skip further processing for the row).
+  !<
+  function validate_ifno(this, ifno_val, nfeatures, nboundchk, &
+                         feature_label, blockname) result(idx)
+    ! -- dummy
+    class(BndExtType), intent(inout) :: this
+    integer(I4B), intent(in) :: ifno_val
+    integer(I4B), intent(in) :: nfeatures
+    integer(I4B), dimension(:), intent(inout) :: nboundchk
+    character(len=*), intent(in) :: feature_label
+    character(len=*), intent(in) :: blockname
+    ! -- return
+    integer(I4B) :: idx
+    !
+    idx = ifno_val
+    if (idx < 1 .or. idx > nfeatures) then
+      write (errmsg, '(a,1x,a,1x,a,i0,a,1x,i0,a)') &
+        trim(blockname), trim(feature_label), '(', idx, &
+        ') must be greater than 0 and less than or equal to', nfeatures, '.'
+      call store_error(errmsg)
+      idx = 0
+      return
+    end if
+    nboundchk(idx) = nboundchk(idx) + 1
+  end function validate_ifno
+
+  !> @brief Report missing or duplicate list-input rows for each feature
+  !!
+  !! Set check_missing=.false. for an optional block where not every
+  !! feature is expected to have a row (duplicates are still reported).
+  !<
+  subroutine report_ifno_coverage(this, nboundchk, nfeatures, feature_label, &
+                                  blockname, check_missing)
+    ! -- dummy
+    class(BndExtType), intent(inout) :: this
+    integer(I4B), dimension(:), intent(in) :: nboundchk
+    integer(I4B), intent(in) :: nfeatures
+    character(len=*), intent(in) :: feature_label
+    character(len=*), intent(in) :: blockname
+    logical(LGP), intent(in), optional :: check_missing
+    ! -- local
+    integer(I4B) :: n
+    logical(LGP) :: do_check_missing
+    !
+    do_check_missing = .true.
+    if (present(check_missing)) do_check_missing = check_missing
+    !
+    do n = 1, nfeatures
+      if (do_check_missing .and. nboundchk(n) == 0) then
+        write (errmsg, '(a,1x,a,1x,a,1x,i0,a)') &
+          trim(blockname), 'no data specified for', trim(feature_label), n, '.'
+        call store_error(errmsg)
+      else if (nboundchk(n) > 1) then
+        write (errmsg, '(a,1x,a,1x,a,1x,i0,1x,a,1x,i0,1x,a)') &
+          trim(blockname), 'data for', trim(feature_label), n, &
+          'specified', nboundchk(n), 'times.'
+        call store_error(errmsg)
+      end if
+    end do
+  end subroutine report_ifno_coverage
+
+  !> @brief Deallocate package memory
   !<
   subroutine bndext_da(this)
     ! -- modules
@@ -194,28 +291,39 @@ contains
     ! -- dummy variables
     class(BndExtType) :: this !< BndExtType object
     !
-    ! -- deallocate checkin paths
-    call mem_deallocate(this%cellid, 'CELLID', this%memoryPath)
-    call mem_deallocate(this%nodeulist, 'NODEULIST', this%memoryPath)
-    call mem_deallocate(this%boundname_cst, 'BOUNDNAME_IDM', this%memoryPath)
-    call mem_deallocate(this%auxvar, 'AUXVAR_IDM', this%memoryPath)
-    !
-    ! -- reassign pointers for base class _da
-    call mem_setptr(this%boundname_cst, 'BOUNDNAME_CST', this%memoryPath)
-    call mem_setptr(this%auxvar, 'AUXVAR', this%memoryPath)
+    if (this%isadvpak /= 0) then
+      !
+      ! -- advanced package cleanup (MAW, SFR, LAK, UZF)
+      nullify (this%featureauxvar)
+      call mem_deallocate(this%auxvar, 'AUXVAR_IDM', this%memoryPath)
+      nullify (this%pkg_ifno)
+    else
+      !
+      ! -- list/array package cleanup
+      call mem_deallocate(this%cellid, 'CELLID', this%memoryPath)
+      call mem_deallocate(this%nodeulist, 'NODEULIST', this%memoryPath)
+      call mem_deallocate(this%boundname_cst, 'BOUNDNAME_IDM', this%memoryPath)
+      call mem_deallocate(this%auxvar, 'AUXVAR_IDM', this%memoryPath)
+      !
+      ! -- reassign pointers for base class _da
+      call mem_setptr(this%boundname_cst, 'BOUNDNAME_CST', this%memoryPath)
+      call mem_setptr(this%auxvar, 'AUXVAR', this%memoryPath)
+    end if
     !
     ! -- scalars
     deallocate (this%readarraygrid)
     deallocate (this%readasarrays)
+    deallocate (this%ts_active)
     nullify (this%readarraygrid)
     nullify (this%readasarrays)
+    nullify (this%ts_active)
     nullify (this%iper)
     !
     ! -- deallocate
     call this%BndType%bnd_da()
   end subroutine bndext_da
 
-  !> @ brief Allocate package scalars
+  !> @brief Allocate package scalars
     !!
     !!  Allocate and initialize base boundary package scalars. This method
     !!  only needs to be overridden if additional scalars are defined
@@ -238,13 +346,15 @@ contains
     ! -- allocate internal scalars
     allocate (this%readarraygrid)
     allocate (this%readasarrays)
+    allocate (this%ts_active)
 
     ! -- initialize internal scalars
     this%readarraygrid = .false.
     this%readasarrays = .false.
+    this%ts_active = .false.
   end subroutine bndext_allocate_scalars
 
-  !> @ brief Allocate package arrays
+  !> @brief Allocate package arrays
     !!
     !!  Allocate and initialize base boundary package arrays. This method
     !!  only needs to be overridden if additional arrays are defined
@@ -260,7 +370,16 @@ contains
     integer(I4B), dimension(:), pointer, contiguous, optional :: nodelist !< package nodelist
     real(DP), dimension(:, :), pointer, contiguous, optional :: auxvar !< package aux variable array
     !
-    ! -- allocate base BndType arrays
+    if (this%isadvpak /= 0) then
+      !
+      ! -- advanced package (MAW, SFR, LAK, UZF): allocate connections-level BndType arrays
+      call this%BndType%allocate_arrays(nodelist, auxvar)
+      call mem_checkin(this%auxvar, 'AUXVAR_IDM', this%memoryPath, 'AUXVAR', &
+                       this%memoryPath)
+      return
+    end if
+    !
+    ! -- list/layerarray/gridarray package: allocate base BndType arrays
     call this%BndType%allocate_arrays(nodelist, auxvar)
     !
     ! -- set input context pointers
@@ -288,7 +407,39 @@ contains
     end if
   end subroutine bndext_allocate_arrays
 
-  !> @ brief Source package options from input context
+  !> @brief Point the per-feature auxiliary variable array at the input
+  !! context's permanent, feature-indexed AUX array.
+  !! For packages with PACKAGEDATA AUX variables only. A live alias,
+  !! permuted from row order to IFNO order, skipping out-of-range IFNO.
+  !<
+  subroutine allocate_featureauxvar(this)
+    ! -- modules
+    use MemoryManagerModule, only: mem_setptr
+    ! -- dummy
+    class(BndExtType) :: this !< BndExtType object
+    ! -- local
+    real(DP), dimension(:, :), allocatable :: aux_row_order
+    integer(I4B) :: n, ifeat, jj, nrow
+    !
+    ! -- set input context PACKAGEDATA pointers
+    call mem_setptr(this%pkg_ifno, 'PACKAGEDATA_IFNO', this%input_mempath)
+    if (this%naux > 0) then
+      call mem_setptr(this%featureauxvar, 'AUX', this%input_mempath)
+      nrow = size(this%pkg_ifno)
+      allocate (aux_row_order(this%naux, nrow))
+      aux_row_order = this%featureauxvar(:, 1:nrow)
+      do n = 1, nrow
+        ifeat = this%pkg_ifno(n)
+        if (ifeat < 1 .or. ifeat > size(this%featureauxvar, 2)) cycle
+        do jj = 1, this%naux
+          this%featureauxvar(jj, ifeat) = aux_row_order(jj, n)
+        end do
+      end do
+      deallocate (aux_row_order)
+    end if
+  end subroutine allocate_featureauxvar
+
+  !> @brief Source package options from input context
   !<
   subroutine source_options(this)
     ! -- modules
@@ -400,7 +551,7 @@ contains
     end if
   end subroutine source_options
 
-  !> @ brief Log package options
+  !> @brief Log package options
   !<
   subroutine log_options(this, found, sfacauxname)
     ! -- modules
@@ -463,7 +614,7 @@ contains
       'END OF '//trim(adjustl(this%text))//' BASE OPTIONS'
   end subroutine log_options
 
-  !> @ brief Source package dimensions from input context
+  !> @brief Source package dimensions from input context
   !<
   subroutine source_dimensions(this)
     use MemoryManagerExtModule, only: mem_set_value
@@ -498,7 +649,7 @@ contains
     end if
   end subroutine source_dimensions
 
-  !> @ brief Update package nodelist
+  !> @brief Update package nodelist
     !!
     !! Convert period updated cellids to node numbers.
     !!
@@ -561,33 +712,38 @@ contains
     end if
   end subroutine cellid_to_nlist
 
-  !> @ brief Update package nodelist
+  !> @brief Update package nodelist
   !!
-  !! Convert period user nodes to reduced nodes
+  !! Convert period user nodes to reduced nodes. Inactive cells are
+  !! excluded by the input loader.
   !!
   !<
   subroutine nodeu_to_nlist(this)
-    ! -- modules
-    use MemoryManagerModule, only: mem_setptr
     ! -- dummy
     class(BndExtType) :: this !< BndExtType object
-    integer(I4B) :: n, noder, nodeuser, ninactive
-
-    ninactive = 0
+    integer(I4B) :: n, noder, nodeuser
+    character(len=LINELENGTH) :: nodestr
 
     ! -- Set the nodelist
     do n = 1, this%nbound
       nodeuser = this%nodeulist(n)
       noder = this%dis%get_nodenumber(nodeuser, 0)
-      if (noder > 0) then
-        this%nodelist(n) = noder
-      else
-        ninactive = ninactive + 1
+      if (noder <= 0) then
+        call this%dis%nodeu_to_string(nodeuser, nodestr)
+        write (errmsg, *) &
+          ' Cell is outside active grid domain: '// &
+          trim(adjustl(nodestr))
+        call store_error(errmsg)
       end if
+      this%nodelist(n) = noder
     end do
 
-    ! update nbound
-    this%nbound = this%nbound - ninactive
+    ! -- exit if errors were found
+    if (count_errors() > 0) then
+      write (errmsg, *) count_errors(), ' errors encountered.'
+      call store_error(errmsg)
+      call store_error_filename(this%input_fname)
+    end if
   end subroutine nodeu_to_nlist
 
   !> @brief Update the nodelist based on layer number variable input
@@ -595,14 +751,15 @@ contains
   !! This is a module scoped routine to check for I<filtyp>
   !! input. If array input was provided, INI<filtyp> and I<filtyp>
   !! will be allocated in the input context.  If the read
-  !! state variable INI<filtyp> is set to 1 during this period
-  !! update, I<filtyp> input was read and is used here to update
-  !! the nodelist.
+  !! state variable INI<filtyp> shows values were given in this period
+  !! block, I<filtyp> input was read and is used here to update the
+  !! nodelist.
   !!
   !<
   subroutine layarr_to_nlist(this)
     ! -- modules
     use MemoryManagerModule, only: mem_setptr
+    use LoadContextModule, only: RS_VALUES, RS_NETCDF
     use ConstantsModule, only: LENVARNAME
     ! -- dummy
     class(BndExtType) :: this !< BndExtType object
@@ -621,7 +778,7 @@ contains
     call mem_setptr(inilay, inilayname, this%input_mempath)
     !
     ! -- check read state
-    if (inilay == 1) then
+    if (inilay == RS_VALUES .or. inilay == RS_NETCDF) then
       ! -- ilay variable was read this period
       !
       ! -- set pointer to input context layer index variable
@@ -673,7 +830,7 @@ contains
     end if
   end subroutine default_nodelist
 
-  !> @ brief Check for valid cellid
+  !> @brief Check for valid cellid
   !<
   subroutine check_cellid(this, ii, cellid, mshape, ndim)
     ! -- modules
@@ -730,7 +887,7 @@ contains
     end select
   end subroutine check_cellid
 
-  !> @ brief Log package stress period input
+  !> @brief Log package stress period input
     !!
     !! Log period based input. This routine requires a package specific
     !! bound_value() routine to report accurate bound values.
@@ -892,7 +1049,7 @@ contains
     deallocate (words)
   end subroutine write_lstfile
 
-  !> @ brief Return a bound value
+  !> @brief Return a bound value
     !!
     !!  Return a bound value associated with an ncolbnd index
     !!  and row.  This function should be overridden in the

@@ -87,7 +87,7 @@ contains
 
   !> @brief Track a particle across a triangular subcell.
   subroutine track_subcell(this, subcell, particle, tmax)
-    use ParticleModule, only: ACTIVE, TERM_NO_EXITS_SUB
+    use ParticleModule, only: TERM_NO_EXITS_SUB
     use ParticleEventModule, only: FEATEXIT, TERMINATE, TIMESTEP, USERTIME
     ! dummy
     class(MethodSubcellTernaryType), intent(inout) :: this
@@ -96,6 +96,7 @@ contains
     real(DP), intent(in) :: tmax
     ! local
     real(DP) :: dt, dtexit, texit
+    logical(LGP) :: snap
     real(DP) :: t0, t, x, y, z0, z
     integer(I4B) :: exit_face, exit_soln, event_code, i, isolv
     type(BarycentricExitSolutionType) :: exit_solutions(2)
@@ -136,17 +137,28 @@ contains
     end if
     texit = t0 + dtexit
 
+    ! Snap an exit within tolerance of the step end.
+    if (t0 /= tmax .and. is_close(texit, tmax)) texit = tmax
+
     ! Select user tracking times to solve. If this is the last time step
     ! in the simulation, times falling after the simulation end time are
     ! only included if the 'extend' option is on, otherwise only times in
     ! the time step are included.
     call this%tracktimes%advance()
     if (this%tracktimes%any()) then
+      snap = .not. is_close(texit, t0)
       do i = this%tracktimes%selection(1), this%tracktimes%selection(2)
         t = this%tracktimes%times(i)
+        if (t <= particle%tusertime) cycle ! already reported
         if (t < t0) cycle
+        ! Snap the exit to the first tracking time after it, if within
+        ! tolerance and the subcell isn't crossed within tolerance.
+        if (t > texit) then
+          if (snap .and. t <= tmax .and. is_close(t, texit)) texit = t
+          snap = .false.
+        end if
         if (t > texit .or. t > tmax) exit
-        dt = t - t0
+        dt = min(t - t0, dtexit)
         call calculate_xyz_position(dt, &
                                     exit_lateral%rxx, exit_lateral%rxy, &
                                     exit_lateral%ryx, exit_lateral%ryy, &
@@ -160,7 +172,6 @@ contains
         particle%y = y
         particle%z = z
         particle%ttrack = t
-        particle%istatus = ACTIVE
         call this%usertime(particle)
       end do
     end if
@@ -174,7 +185,6 @@ contains
       t = tmax
       dt = t - t0
       exit_face = 0
-      particle%istatus = ACTIVE
       particle%advancing = .false.
       event_code = TIMESTEP
     else
@@ -202,20 +212,30 @@ contains
     if (event_code == TIMESTEP) then
       call this%timestep(particle)
     else if (event_code == FEATEXIT) then
-      call this%subcellexit(particle)
+      call this%subcellexit(particle, tmax)
     end if
 
   end subroutine track_subcell
 
   !> @brief Determine earliest exit face
+  !!
+  !! Travel times within roundoff of each other (is_close) are tied,
+  !! and ties go to the lateral face, as in the Pollock method, where
+  !! z comes last. A particle aimed exactly at an edge between the top
+  !! or bottom and a lateral face reaches both at the same time, but
+  !! the travel times are computed separately and can differ in the
+  !! last few bits, which would let roundoff decide the face.
+  !<
   function pick_exit(exit_solutions) result(exit_soln)
     type(BarycentricExitSolutionType), intent(in) :: exit_solutions(2)
     integer(I4B) :: exit_soln
 
     if (exit_solutions(1)%itopbotexit == 0) then
       exit_soln = 2 ! lateral
-    else if (exit_solutions(2)%itrifaceexit == 0 .or. &
-             exit_solutions(1)%dt < exit_solutions(2)%dt) then
+    else if (exit_solutions(2)%itrifaceexit == 0) then
+      exit_soln = 1 ! top/bottom
+    else if (exit_solutions(1)%dt < exit_solutions(2)%dt .and. &
+             .not. is_close(exit_solutions(1)%dt, exit_solutions(2)%dt)) then
       exit_soln = 1 ! top/bottom
     else
       exit_soln = 2 ! lateral
@@ -444,6 +464,7 @@ contains
         dt = -x / v1
         itopbotexit = -1
       end if
+      if (dt < DZERO) dt = DZERO
       dvdx = DZERO
       status = OK_EXIT_CONSTANT
       return
@@ -451,8 +472,16 @@ contains
 
     ! Velocity has a linear variation.
     ! Compute velocity corresponding to particle position
+    ! Take the face velocity exactly if the particle is on a face,
+    ! rather than rely on the interpolation reproducing it.
     dvdx = dv / dx
-    v = (DONE - xL) * v1 + xL * v2
+    if (xL <= DZERO) then
+      v = v1
+    else if (xL >= DONE) then
+      v = v2
+    else
+      v = (DONE - xL) * v1 + xL * v2
+    end if
 
     ! If flow is into the cell from both sides there is no outflow.
     ! In that case, set status = 3 and return
@@ -503,7 +532,12 @@ contains
     end if
 
     ! Compute travel time to exit face. Return with status = 0
-    dt = log(abs(vr)) / dvdx
+    ! A particle on the face it's moving towards exits immediately.
+    if ((xL <= DZERO .and. v < DZERO) .or. (xL >= DONE .and. v > DZERO)) then
+      dt = DZERO
+    else
+      dt = max(log(abs(vr)) / dvdx, DZERO)
+    end if
     status = OK_EXIT
   end subroutine calculate_dt
 

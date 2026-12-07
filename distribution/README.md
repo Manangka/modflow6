@@ -117,7 +117,7 @@ To make a release,
 9. reset the develop branch
 10. release downstream repos
 
-Complete steps 1-3 in consultation with the development team, then steps 4 and 5 once the release is greenlit. Step 5 triggers automation for steps 6-8. Step 6 happens automatically; steps 7 and 8 require review and manual sign-off. Steps 9 and 10 are performed manually.
+Complete steps 1-3 in consultation with the development team, then steps 4 and 5 once the release is greenlit. Step 5 triggers automation for steps 6-8, by pushing the branch or, for a new minor release, dispatching the workflow manually. Step 6 happens automatically; steps 7 and 8 require review and manual sign-off. Steps 9 and 10 are performed manually.
 
 It is typical to undergo several iterations of 5-6 as candidate distributions are reviewed and issues are identified and resolved. The MF6IO guide in particular should be carefully inspected. Some things to look for:
 
@@ -133,7 +133,7 @@ Pause merging of new features to the mainline for 1-2 weeks prior to the anticip
 
 Determine whether any new developments need feature flags. To help keep the trunk prepared for a prompt release, it may be convenient to guard code and docs with feature flags by convention until the new features are ready for release.
 
-Code can be guarded with the `developmode` routine in `FeatureFlagsModule`. DFN variables may be guarded with an attribute `developmode true`. LaTeX sections may be wrapped in `\ifdevelopmode ... \fi`
+Code can be guarded with the `developmode` routine in `FeatureFlagsModule`. DFN variables may be guarded with an attribute `developmode true`. Variables whose names start with `dev_` are permanent developer options, never released, and are treated as `developmode true`. LaTeX sections may be wrapped in `\ifdevelopmode ... \fi`
 
 ### Review deprecations
 
@@ -141,11 +141,13 @@ Before proceeding with a release, check for deprecated DFN variables due for rem
 
 ### Review release notes
 
-Double-check release notes in `doc/ReleaseNotes/develop.toml` with the authors of any changes to be included in the release.
+Double-check release notes in `doc/ReleaseNotes/items/` with the authors of any changes to be included in the release. Each file in that directory is one release note.
 
-For hotfix releases, `develop.toml` must be trimmed manually on the release branch. For patch releases made from `develop`, release notes are automatically filtered to include only fixes.
+For hotfix releases, files for features not included in the hotfix must be removed manually on the release branch. For patch releases made from `develop`, release notes are automatically filtered to include only fixes and examples.
 
-**Note**: For all releases, add a line to the Release History section of `ReleaseNotes.tex` providing the version number, date and DOI of the release, e.g. `6.4.4 & February 13, 2024 & \url{https://doi.org/10.5066/P9FL1JCC}`. DOIs are updated with minor releases and remain the same for patch releases.
+**Note**: A line providing the version number, date and DOI of the release, e.g. `6.4.4 & February 13, 2024 & \url{https://doi.org/10.5066/P9FL1JCC}`, is added to the Release History section of `ReleaseNotes.tex` automatically, using `doc/ReleaseNotes/release_history.py` (`pixi run add-release-history`). This happens in the release workflow's `prepare` job, before anything is built (see [Build assets/distributions](#build-assetsdistributions)). The date is the date the workflow starts, which is also used for build timestamps and the software citation. If the line already exists, because the release is being retried or the line was added by hand, its date is updated and its DOI kept, so a release retried on a later day is dated by the build that ships. DOIs are updated with minor releases and remain the same for patch releases, so patch releases reuse the DOI of the minor release they patch.
+
+A new minor release needs its DOI provided. Pushing a `vX.Y.0` branch does not trigger the release workflow, since a push can't take input. Start the release with `workflow_dispatch` and the `doi` input instead (see [Workflow triggers](#workflow-triggers)). The DOI may be given bare (`10.5066/P1PGE9XW`) or as a link. As a safeguard, a release started without a DOI, or with an invalid one, fails immediately, before anything is built, unless the release branch already has a line for the release with the DOI. The date and DOI in the release history are also used in the software citation in the drafted GitHub release.
 
 ### Release examples repo
 
@@ -153,7 +155,7 @@ MODFLOW 6 [example models](https://github.com/MODFLOW-ORG/modflow6-examples) are
 
 ### Create a release branch
 
-Create a release candidate branch from `develop` or `master`. The branch's name must begin with `v` followed by the version number. For a dry run in which a candidate distribution is built but the release does not proceed, append `rc` to the version string, e.g. `v6.4.0rc`. For an approved release, include *only* the version number.
+Create a release branch from `develop` or `master`. The branch's name must be `v` followed by the version number, e.g. `v6.4.0`.
 
 ```shell
 git checkout develop
@@ -162,11 +164,13 @@ git switch -c v6.4.0
 
 Push the branch to the repository. This triggers the release workflow. 
 
+Pushing a `vX.Y.Z` branch triggers the release workflow for patch releases (`Z` is not 0). A new minor release, `vX.Y.0`, does not trigger on push as it needs its DOI: push the branch, then [dispatch the workflow manually](#workflow-triggers) from it with the `doi` input.
+
 ### Build assets/distributions
 
-GitHub actions runs the release workflow and builds binaries, documentation and distribution archives for supported platforms.
+A `prepare` job first commits the release metadata (version strings, timestamps and the release history row, via `pixi run prepare-release`) on top of the release branch. The build, docs and dist jobs all build that commit, and it's pushed to the release branch only if the build succeeds, so what's built is exactly what merges to `master`. If the branch moved during the build, the push fails; rerun the release. If the branch already has the metadata, e.g. from an earlier run the same day, no commit is made; a rerun on a later day commits the new date.
 
-If this is a dry run (branch name ends with `rc`) binaries are built with `IDEVELOPMODE` set to 1, and the workflow ends after uploading artifacts for review. If this is not a dry run, the workflow will continue, drafting a pull request against the `master` branch after the build completes.
+Then the workflow drafts a pull request against the `master` branch from the release branch, unless one is already open. Nothing is released until that pull request is merged, so to abandon a release (e.g. if the distributions fail inspection), close the pull request and delete the release branch.
 
 ### Merge release branch to master
 
@@ -185,47 +189,17 @@ Visit the USGS "MODFLOW and Related Programs" site for information on MODFLOW 6 
 ```
 
 The citation string can be rendered with `pixi run update-version -c`. Pass the
-release DOI link via `--doi` (`-d`), e.g.
-`pixi run update-version -c -d https://doi.org/10.5066/P1PGE9XW`; without it the
-umbrella MODFLOW software DOI is used. The DOI on the last line is the original
-and stays the same.
+release DOI link via `--doi` (`-d`) and the release date via `--date`, e.g.
+`pixi run update-version -c -d https://doi.org/10.5066/P1PGE9XW --date 2026-09-21`;
+without them the date and DOI in the release history row for the version in
+`ReleaseNotes.tex` are used, or if there is no row, today's date and the umbrella
+MODFLOW software DOI. The DOI on the last line is the original and stays the same.
 
 Publish the release.
 
 ### Reset the develop branch
 
-Make a new branch from `master`:
-
-```shell
-git checkout master
-git switch -c post-6.x.y-release-reset
-```
-
-#### Update version strings
-
-Update the version number for the next development cycle:
-
-```shell
-pixi run update-version -v 6.x.y.dev0
-```
-
-This will substitute the new version number into the necessary files and set `IDEVELOPMODE` back to 1.
-
-#### Archive release notes
-
-Generate LaTeX for archiving this version's release notes.
-
-```shell
-pixi run make-release-notes --archive
-```
-
-Move/rename the generated `develop.tex` to `doc/ReleaseNotes/previous/vx.y.z.tex` (where `x.y.z` is the version just released), then insert a new line `\input{./previous/vx.y.z.tex}` at the top of `doc/ReleaseNotes/appendixA.tex`.
-
-**Note**: in `--archive` mode the version and date in the `\subsection{Version mf...}` header are taken from the last row of the Release History table in `ReleaseNotes.tex`, which should have been added as a pre-release step (see the note under [Review release notes](#review-release-notes)).
-
-Then reset `doc/ReleaseNotes/develop.toml` for the next development cycle by removing every `[[items]]` entry. Keep the `[sections]` and `[subsections]` tables intact &mdash; clear only the `[[items]]`. For a minor release, remove all items. For a patch release, remove only the fix items that the release included; the rest carry forward to the next minor release.
-
-Create and merge (don't squash) a pull request from this branch into `develop`.
+When a release is published, the `reset` job in `.github/workflows/release_dispatch.yml` creates a branch called `post-release-<version>-reset` from `master`, with several changes: updating version strings (bump minor number, add `.dev0` suffix), setting `IDEVELOPMODE = 1`, and archiving/clearing the release notes. Release notes are archived to `doc/ReleaseNotes/previous/v<version>.tex` and cleared by deleting the files from `doc/ReleaseNotes/items/` (`pixi run reset-release-notes`). The job then creates a PR from this branch into `develop`. Merge (do not squash) the PR.
 
 ### Release downstream repos
 
@@ -266,6 +240,8 @@ pixi run update-version -v 6.4.1
 python update_version.py -v 6.4.1 # or from the distribution/ folder
 ```
 
+The `--date` option (`YYYY-MM-DD`) sets the date used in timestamps, instead of today's. The release workflow passes one date to `prepare_release.py`, so timestamps and the release history agree.
+
 If a `--version` value is not provided, the version string will not be changed, just dates and timestamps. The `--version` value may contain trailing letters, e.g.
 
 ```shell
@@ -296,12 +272,9 @@ python deprecations.py # or from the doc/mf6io/mf6ivar/ folder
 
 ### Benchmarking examples
 
-The `benchmark.py` script benchmarks the current development version of MODFLOW 6 against the latest release rebuilt in development mode, using the models from the `MODFLOW-ORG/modflow6-examples` repository.
+The `benchmark.py` script benchmarks the current development version of MODFLOW 6 against the latest release rebuilt in development mode, using the models from the `MODFLOW-ORG/modflow6-examples` repository. The examples are run and timed by `autotest/test_examples.py` (see the developer docs), and the results are written to a markdown table `run-time-comparison.md`, which `build_docs.py` converts to LaTeX for the release notes.
 
-Paths to pre-built binaries for both versions can be provided via the `--current-bin-path` (short `-c`) and `--previous-bin-path` (short `-p`) command line options. If bin paths are not provided, executables are rebuilt in the default locations:
-
-- `<project root>/bin`: current development version
-- `<project root>/bin/rebuilt`: previous version
+The `--bin-path` option sets the directory containing the current version, with the previous version in the `rebuilt` subdirectory. The default is `<project root>/bin`. Missing executables are built: the current version from source with Meson, and the previous version by rebuilding the latest release in develop mode (via `autotest/get_exes.py`).
 
 The examples repository must first be installed and prepared as described above. Its path may be explicitly provided with the `--examples-repo-path` (short `-e`) option. If no path is provided, the repository is assumed to be named `modflow6-examples` and live side-by-side with the `modflow6` repository on the filesystem.
 
@@ -356,7 +329,7 @@ The `check_dist.py` script runs some checks on the distribution, e.g.:
 
 ```shell
 pixi run check-dist --path $DISTDIR
-pytest -v -s check_dist.py --path $DISTDIR # or from the distributions/ folder
+pytest -v -n auto --dist loadgroup check_dist.py --path $DISTDIR # or from the distribution/ folder
 ```
 
 ### Testing scripts
@@ -386,15 +359,17 @@ The scripts in this directory are used by two GitHub Actions workflows:
 
 The `release.yml` workflow has no triggers of its own, and must be dispatched by `.github/workflows/release_dispatch.yml`, in one of two ways:
 
-- Pushing a branch with a suitable name (e.g. `vx.y.z[rc]`) to the `MODFLOW-ORG/modflow6` repository. This is how releases are typically triggered.
-- Triggering the workflow via GitHub CLI or web UI. Useful for testing release candidates or verifying the release automation before a final release is made.
+- Pushing a branch named `vx.y.z` for a patch release (`z` not 0) to the `MODFLOW-ORG/modflow6` repository.
+- Triggering the workflow via GitHub CLI or web UI. This is how to release a new minor version (`vx.y.0`), as it takes the release's DOI as input. Dispatch from the release branch, giving its name as the `branch` input. For a patch release, set `patch` to true.
 
 The `release.yml` workflow is a callable function for producing distributions. It uses the scripts in this directory to build a distribution for each supported platform. Custom actions in `.github/actions/` are also used for extended builds.
+
+In release mode, `release.yml` commits the release metadata on top of `ref` and builds that commit without pushing it. Callers get it as the `release-commit` artifact, a git bundle, and its SHA as the `sha` output; `release_dispatch.yml` pushes it to the release branch. Jobs check it out with the `checkout-release` action. In develop mode, `ref` is built as is, and `version` defaults to its `version.txt`; only the docs and `code.json` are dated by the build.
 
 This workflow is also used by the [nightly build repository](https://github.com/MODFLOW-ORG/modflow6-nightly-build).
 
 ### Testing workflows
 
-The `workflow_dispatch` event is GitHub's mechanism for manually triggering workflows. This can be accomplished from the Actions tab in the GitHub UI. This is a convenient way to test the release procedure and evaluate release candidate distributions.
+The `workflow_dispatch` event is GitHub's mechanism for manually triggering workflows. This can be accomplished from the Actions tab in the GitHub UI. However the release is triggered, it is only made once the drafted release pull request is merged, so a release can be abandoned by closing the pull request and deleting the release branch. Development-mode and release-mode distributions are also built from `develop` by the [nightly build repository](https://github.com/MODFLOW-ORG/modflow6-nightly-build), which is useful for testing changes to `release.yml`.
 
 To dispatch the release workflow, navigate to the Actions tab of this repository. Select the release dispatch workflow. A `Run workflow` button should be visible in an alert at the top of the list of workflow runs. Click the `Run workflow` button, providing suitable values for the inputs.

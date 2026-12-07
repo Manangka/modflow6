@@ -305,7 +305,7 @@ contains
     class(MatrixBaseType), pointer :: matrix_sln
     ! -- local
     integer(I4B) :: i, n, ipos
-    real(DP) :: cond, stage, qriv !, rbot
+    real(DP) :: qriv
     !
     ! -- pakmvrobj fc
     if (this%imover == 1) then
@@ -320,12 +320,14 @@ contains
       call matrix_sln%add_value_pos(idxglo(ipos), this%hcof(i))
       !
       ! -- If mover is active and this river cell is discharging,
-      !    store available water (as positive value).
-      stage = this%stage(i)
-      if (this%imover == 1 .and. this%xnew(n) > stage) then
-        cond = this%cond_mult(i)
-        qriv = cond * (this%xnew(n) - stage)
-        call this%pakmvrobj%accumulate_qformvr(i, qriv)
+      !    store available water (as positive value). Use the assembled
+      !    coefficients so terms added to hcof and rhs after riv_cf, such
+      !    as the BUY density terms, are included.
+      if (this%imover == 1) then
+        qriv = this%rhs(i) - this%hcof(i) * this%xnew(n)
+        if (qriv > DZERO) then
+          call this%pakmvrobj%accumulate_qformvr(i, qriv)
+        end if
       end if
     end do
   end subroutine riv_fc
@@ -401,7 +403,7 @@ contains
     !
     ! -- store backup copy of conductance values
     do n = 1, this%nbound
-      this%condinput(n) = this%cond_mult(n)
+      this%condinput(n) = this%cond(n)
     end do
   end subroutine riv_store_user_cond
 
@@ -421,6 +423,9 @@ contains
     else
       cond = this%cond(row)
     end if
+    !
+    ! -- apply the viscosity ratio
+    if (this%ivsc == 1) cond = cond * this%viscratio(row)
   end function cond_mult
 
   !> @brief Return requested boundary value
@@ -439,7 +444,11 @@ contains
     case (1)
       bndval = this%stage(row)
     case (2)
-      bndval = this%cond_mult(row)
+      ! input conductance with the AUXMULTCOL multiplier
+      bndval = this%cond(row)
+      if (this%iauxmultcol > 0) then
+        bndval = bndval * this%auxvar(this%iauxmultcol, row)
+      end if
     case (3)
       bndval = this%rbot(row)
     case default

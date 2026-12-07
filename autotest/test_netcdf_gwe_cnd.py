@@ -20,11 +20,33 @@ except:
     raise Exception(msg)
 
 from framework import TestFramework
-from test_gwe_cnd import cases
+from test_gwe_cnd import cases, cpw, rhow
 
 xa = pytest.importorskip("xarray")
 xu = pytest.importorskip("xugrid")
 nc = pytest.importorskip("netCDF4")
+
+# WKT1 for EPSG:26918 (NAD83 / UTM zone 18N)
+WKT1 = (
+    'PROJCS["NAD83 / UTM zone 18N",'
+    'GEOGCS["NAD83",'
+    'DATUM["North_American_Datum_1983",'
+    'SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],'
+    'AUTHORITY["EPSG","6269"]],'
+    'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+    'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+    'AUTHORITY["EPSG","4269"]],'
+    'PROJECTION["Transverse_Mercator"],'
+    'PARAMETER["latitude_of_origin",0],'
+    'PARAMETER["central_meridian",-75],'
+    'PARAMETER["scale_factor",0.9996],'
+    'PARAMETER["false_easting",500000],'
+    'PARAMETER["false_northing",0],'
+    'UNIT["metre",1,AUTHORITY["EPSG","9001"]],'
+    'AXIS["Easting",EAST],'
+    'AXIS["Northing",NORTH],'
+    'AUTHORITY["EPSG","26918"]]'
+)
 
 
 def build_models(idx, test, export, gridded_input):
@@ -36,6 +58,13 @@ def build_models(idx, test, export, gridded_input):
     gwe.dis.export_array_netcdf = True
     gwe.ic.export_array_netcdf = True
     gwe.cnd.export_array_netcdf = True
+    gwe.est.export_array_netcdf = True
+    # distinct per-cell decay rates, exported and read back; decay isn't
+    # activated, so the results don't change
+    shape = (gwe.dis.nlay.get_data(), gwe.dis.nrow.get_data(), gwe.dis.ncol.get_data())
+    frac = np.arange(np.prod(shape), dtype=float).reshape(shape) / np.prod(shape)
+    gwe.est.decay_water = 1.0e-3 * (1.0 + frac)
+    gwe.est.decay_solid = 2.0e-3 * (1.0 + frac)
 
     name = "gwe-" + cases[idx]
 
@@ -48,6 +77,7 @@ def build_models(idx, test, export, gridded_input):
     # netcdf config
     ncf = flopy.mf6.ModflowUtlncf(
         gwe.dis,
+        wkt=WKT1,
         filename=f"{name}.dis.ncf",
     )
 
@@ -124,6 +154,20 @@ def check_output(idx, test, export, gridded_input):
             f.write("  kts  NETCDF\n")
             f.write("END griddata\n")
 
+        with open(test.workspace / f"{name}.est", "w") as f:
+            f.write("BEGIN options\n")
+            f.write("  SAVE_FLOWS\n")
+            f.write(f"  HEAT_CAPACITY_WATER  {cpw}\n")
+            f.write(f"  DENSITY_WATER  {rhow}\n")
+            f.write("END options\n\n")
+            f.write("BEGIN griddata\n")
+            f.write("  porosity  NETCDF\n")
+            f.write("  heat_capacity_solid  NETCDF\n")
+            f.write("  density_solid  NETCDF\n")
+            f.write("  decay_water  NETCDF\n")
+            f.write("  decay_solid  NETCDF\n")
+            f.write("END griddata\n")
+
         success, buff = flopy.run_model(
             test.targets["mf6"],
             test.workspace / "mfsim.nam",
@@ -134,7 +178,44 @@ def check_output(idx, test, export, gridded_input):
         assert success
         test.success = success
 
+        # decay isn't active, so the decay arrays don't change the results:
+        # check they were read
+        lst = (test.workspace / f"{name}.lst").read_text()
+        for array in ("DECAY_WATER", "DECAY_SOLID"):
+            assert f"{array} set from input file" in lst, f"{array} not read"
+
     check(idx, test)
+
+    # verify CRS attributes and z/z_lN on the
+    # real dependent-variable output file
+    with nc.Dataset(test.workspace / f"{name}.nc") as ds:
+        if export == "structured":
+            proj = ds.variables["projection"]
+            assert "GeoTransform" not in proj.ncattrs()
+            assert "spatial_ref" not in proj.ncattrs()
+            assert proj.getncattr("wkt") == WKT1
+            assert proj.getncattr("grid_mapping_name") == "transverse_mercator"
+            assert proj.getncattr("longitude_of_central_meridian") == -75.0
+            assert proj.getncattr("latitude_of_projection_origin") == 0.0
+            assert proj.getncattr("scale_factor_at_central_meridian") == 0.9996
+            assert proj.getncattr("false_easting") == 500000.0
+            assert proj.getncattr("false_northing") == 0.0
+            assert proj.getncattr("semi_major_axis") == 6378137.0
+            assert proj.getncattr("inverse_flattening") == 298.257222101
+
+            z = ds.variables["z"]
+            assert z.getncattr("standard_name") == "altitude"
+            assert z.getncattr("positive") == "up"
+            assert "coordinates" in ds.variables["temperature"].ncattrs()
+            assert "z" in ds.variables["temperature"].getncattr("coordinates").split()
+        elif export == "ugrid":
+            # test_gwe_cnd is a single-layer (nlay=1) model
+            z = ds.variables["z_l1"]
+            assert z.getncattr("standard_name") == "altitude"
+            assert z.getncattr("positive") == "up"
+            assert z.getncattr("layer") == 1
+            coords = ds.variables["temperature_l1"].getncattr("coordinates").split()
+            assert "z_l1" in coords
 
     fpth = os.path.join(test.workspace, f"{name}.ucn")
     try:
@@ -182,6 +263,7 @@ def check_output(idx, test, export, gridded_input):
         assert not v.startswith("dis")
         assert not v.startswith("ic")
         assert not v.startswith("cnd")
+        assert not v.startswith("est")
 
     xds.close()
 
@@ -207,6 +289,11 @@ def check_output(idx, test, export, gridded_input):
         "cnd_ath1_l",
         "cnd_ktw_l",
         "cnd_kts_l",
+        "est_porosity_l",
+        "est_heat_capacity_solid_l",
+        "est_density_solid_l",
+        "est_decay_water_l",
+        "est_decay_solid_l",
     ]
 
     # Compare NetCDF package input arrays with FloPy arrays
@@ -214,7 +301,7 @@ def check_output(idx, test, export, gridded_input):
     for i, var in enumerate(vlist):
         tokens = var.split("_", 1)
         package_name = tokens[0]
-        array_name = tokens[1].split("_")[0]
+        array_name = tokens[1].removesuffix("_l")
         package = getattr(gwe, package_name)
         b = getattr(package, array_name).array
         if export == "ugrid":
@@ -228,7 +315,7 @@ def check_output(idx, test, export, gridded_input):
                     f"NetCDF input array comparison failure, variable={var}"
                 )
         elif export == "structured":
-            var = var.replace("_l", "")
+            var = var.removesuffix("_l")
             assert np.allclose(
                 # np.array(b).flatten(), xds[var].data
                 np.array(b),

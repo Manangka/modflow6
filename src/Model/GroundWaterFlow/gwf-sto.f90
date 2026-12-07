@@ -25,6 +25,10 @@ module GwfStoModule
   use TimeSchemeEnumModule
   use TimeSchemeInterfaceModule, only: TimeSchemeInterface
   use TimeSchemeFactoryModule, only: create_time_scheme
+  use GwfStoExtModule, only: GwfStoFormContainerType, &
+                             GwfStoFormulationType, &
+                             MAX_EXT_STO_FORMS, &
+                             DEFAULT_STORAGE
 
   implicit none
   public :: GwfStoType, sto_cr
@@ -54,34 +58,57 @@ module GwfStoModule
     character(len=:), pointer :: storage !< input context storage string
     integer(I4B), pointer :: itimescheme => null() !< time discretization scheme
     class(TimeSchemeInterface), public, pointer :: time_scheme => null() !< time discretization scheme instance
+    type(CircularBufferType), pointer, private :: hold_buffer => null() !< previous heads, only associated during fc, fn and cq
+
+    integer(I4B), dimension(:), pointer, contiguous :: iformulation => null() !< active formulation for the connection (size: n)
+                                                                              !! with values 0 (= default) up to SIZE_STORAGE_FORM - 1
+    type(GwfStoFormContainerType), dimension(MAX_EXT_STO_FORMS), private :: &
+      sto_formulations !< alternative storage calculations by extension
+    class(GwfStoFormulationType), pointer :: default_form => null() !< default storage formulation
   contains
     procedure :: sto_ar
     procedure :: sto_rp
     procedure :: sto_ad
     procedure :: sto_fc
-    procedure :: sto_fc_ss
-    procedure :: sto_fc_sy
     procedure :: sto_fn
-    procedure :: sto_fn_ss
-    procedure :: sto_fn_sy
     procedure :: sto_cq
-    procedure :: sto_cq_ss
-    procedure :: sto_cq_sy
     procedure :: sto_bd
     procedure :: sto_save_model_flows
     procedure :: sto_da
     procedure :: allocate_scalars
+    procedure :: add_sto_formulation
+    ! private
     procedure, private :: allocate_arrays
-    !procedure, private :: register_handlers
     procedure, private :: source_options
     procedure, private :: source_data
     procedure, private :: log_options
     procedure, private :: save_old_ss_sy
+    procedure, private :: fc_default_sto
+    procedure, private :: fn_default_sto
+    procedure, private :: cq_default_sto
+
   end type
+
+  !> @brief Default storage formulation
+  !!
+  !! Wraps the standard STO fill so it participates in the additive list of
+  !! storage formulations. Nodes claimed by an exclusive formulation are
+  !! skipped.
+  !<
+  type, extends(GwfStoFormulationType) :: DefaultStorageFormulationType
+    class(GwfStoType), pointer :: sto => null() !< owning STO package
+  contains
+    procedure :: is_active => default_storage_is_active
+    procedure :: fc => default_storage_fc
+    procedure :: fn => default_storage_fn
+    procedure :: cq => default_storage_cq
+    procedure :: bd => default_storage_bd
+    procedure :: save_flows => default_storage_save_flows
+  end type DefaultStorageFormulationType
 
 contains
 
-  !> @ brief Create a new package object
+  !> @brief Create a new package object
   !!
   !!  Create a new storage (STO) object
   !!
@@ -108,7 +135,7 @@ contains
     stoobj%iout = iout
   end subroutine sto_cr
 
-  !> @ brief Allocate and read method for package
+  !> @brief Allocate and read method for package
   !!
   !!  Method to allocate and read static data for the STO package.
   !!
@@ -157,9 +184,10 @@ contains
     if (this%intvs /= 0) then
       call this%tvs%ar(this%dis)
     end if
+
   end subroutine sto_ar
 
-  !> @ brief Read and prepare method for package
+  !> @brief Read and prepare method for package
   !!
   !!  Method to read and prepare stress period data for the STO package.
   !!
@@ -184,35 +212,35 @@ contains
     ! -- confirm package is active
     if (this%inunit <= 0) return
     !
-    ! -- confirm loaded iper
-    if (this%iper /= kper) return
-    !
-    write (this%iout, '(//,1x,a)') 'PROCESSING STORAGE PERIOD DATA'
-    !
-    ! -- set period iss
-    if (this%storage == 'STEADY-STATE') then
-      this%iss = 1
-    else if (this%storage == 'TRANSIENT') then
-      this%iss = 0
-    else
-      write (errmsg, '(a,a)') 'Unknown STORAGE data tag: ', &
-        trim(this%storage)
-      call store_error(errmsg)
-      call store_error_filename(this%input_fname)
+    ! -- process STO period data if loaded for this period
+    if (this%iper == kper) then
+      write (this%iout, '(//,1x,a)') 'PROCESSING STORAGE PERIOD DATA'
+      !
+      ! -- set period iss
+      if (this%storage == 'STEADY-STATE') then
+        this%iss = 1
+      else if (this%storage == 'TRANSIENT') then
+        this%iss = 0
+      else
+        write (errmsg, '(a,a)') 'Unknown STORAGE data tag: ', &
+          trim(this%storage)
+        call store_error(errmsg)
+        call store_error_filename(this%input_fname)
+      end if
+      !
+      write (this%iout, '(1x,a)') 'END PROCESSING STORAGE PERIOD DATA'
+      !
+      write (this%iout, '(//1X,A,I0,A,A,/)') &
+        'STRESS PERIOD ', kper, ' IS ', trim(adjustl(css(this%iss)))
     end if
     !
-    write (this%iout, '(1x,a)') 'END PROCESSING STORAGE PERIOD DATA'
-    !
-    write (this%iout, '(//1X,A,I0,A,A,/)') &
-      'STRESS PERIOD ', kper, ' IS ', trim(adjustl(css(this%iss)))
-    !
-    ! -- TVS
+    ! -- TVS (has its own PERIOD blocks independent of STO)
     if (this%intvs /= 0) then
       call this%tvs%rp()
     end if
   end subroutine sto_rp
 
-  !> @ brief Advance the package
+  !> @brief Advance the package
   !!
   !!  Advance data in the STO package.
   !!
@@ -220,11 +248,14 @@ contains
   subroutine sto_ad(this)
     ! -- modules
     use TdisModule, only: kstp
+    use SimVariablesModule, only: iFailedStepRetry
     ! -- dummy variables
     class(GwfStoType) :: this !< GwfStoType object
     !
-    ! -- Store ss and sy values from end of last time step if needed
-    if (this%integratechanges /= 0 .and. kstp > 1) then
+    ! -- Store ss and sy values from end of last time step if needed; on a
+    !    retry ss and sy hold the failed try's TVS values, so keep the saved
+    if (this%integratechanges /= 0 .and. kstp > 1 .and. &
+        iFailedStepRetry == 0) then
       call this%save_old_ss_sy()
     end if
     !
@@ -234,24 +265,24 @@ contains
     end if
   end subroutine sto_ad
 
-  !> @ brief Fill A and right-hand side for the package
+  !> @brief Fill A and right-hand side for the package
   !!
   !!  Fill the coefficient matrix and right-hand side with the STO package terms.
   !!
   !<
   subroutine sto_fc(this, kiter, hold_buffer, hnew, matrix_sln, idxglo, rhs)
-    ! -- modules
     use TdisModule, only: delt
     ! -- dummy variables
     class(GwfStoType) :: this !< GwfStoType object
     integer(I4B), intent(in) :: kiter !< outer iteration number
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
+    type(CircularBufferType), intent(in), target :: hold_buffer !< heads at the end of previous time steps
     real(DP), intent(in), dimension(:) :: hnew !< current heads
     class(MatrixBaseType), pointer :: matrix_sln !< A matrix
     integer(I4B), intent(in), dimension(:) :: idxglo !< global index model to solution
     real(DP), intent(inout), dimension(:) :: rhs !< right-hand side
     ! -- local variables
-
+    integer(I4B) :: iform
+    real(DP), pointer, dimension(:) :: hold !< heads at the end of the previous time step
     ! -- formats
     character(len=*), parameter :: fmtsperror = &
       &"('DETECTED TIME STEP LENGTH OF ZERO.  GWF STORAGE PACKAGE CANNOT BE ', &
@@ -266,66 +297,153 @@ contains
       call store_error(errmsg, terminate=.TRUE.)
     end if
     !
-    ! -- specific storage contribution
-    call this%sto_fc_ss(hold_buffer, hnew, matrix_sln, idxglo, rhs)
+    ! -- The default formulation needs the full head history for the time
+    !    scheme; extension formulations only get the previous time step heads.
+    this%hold_buffer => hold_buffer
+    hold => hold_buffer%rget(1)
     !
-    ! -- specific yield contributions
-    call this%sto_fc_sy(hold_buffer, hnew, matrix_sln, idxglo, rhs)
-
+    ! -- Each active formulation runs over all cells and adds its storage
+    !    terms; the default storage formulation is always active.
+    call this%default_form%fc(kiter, matrix_sln, rhs, idxglo, hold, hnew)
+    do iform = 1, MAX_EXT_STO_FORMS
+      if (this%sto_formulations(iform)%is_active) then
+        call this%sto_formulations(iform)%form%fc( &
+          kiter, matrix_sln, rhs, idxglo, hold, hnew)
+      end if
+    end do
+    this%hold_buffer => null()
   end subroutine sto_fc
 
-  subroutine sto_fc_ss(this, hold_buffer, hnew, matrix_sln, idxglo, rhs)
-    ! -- modules
-    ! -- dummy variables
-    class(GwfStoType) :: this !< GwfStoType object
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
-    real(DP), intent(in), dimension(:), target :: hnew !< current heads
-    class(MatrixBaseType), pointer :: matrix_sln !< A matrix
-    integer(I4B), intent(in), dimension(:) :: idxglo !< global index model to solution
-    real(DP), intent(inout), dimension(:) :: rhs !< right-hand side
-    ! -- local variables
+  !> @brief Fill coefficients for the default storage formulation
+  !!
+  !! Runs over all cells and fills the standard STO terms, skipping cells claimed by an
+  !! exclusive formulation. The previous heads are taken from the STO head
+  !! buffer instead of h_old.
+  !<
+  subroutine default_storage_fc(this, kiter, matrix_sln, rhs, &
+                                idxglo, h_old, h_new)
+    class(DefaultStorageFormulationType), intent(inout) :: this !< default formulation
+    integer(I4B), intent(in) :: kiter !< outer iteration number
+    class(MatrixBaseType), pointer, intent(inout) :: matrix_sln !< A matrix
+    real(DP), dimension(:), intent(inout) :: rhs !< right-hand side
+    integer(I4B), dimension(:), intent(in) :: idxglo !< global index model to solution
+    real(DP), dimension(:), intent(in) :: h_old !< previous heads (unused)
+    real(DP), dimension(:), intent(in) :: h_new !< current heads
+    ! local
     integer(I4B) :: n
+
+    do n = 1, this%sto%dis%nodes
+      if (this%sto%ibound(n) < 1) cycle
+      ! skip cells claimed by an exclusive formulation
+      if (this%sto%iformulation(n) /= DEFAULT_STORAGE) cycle
+      call this%sto%fc_default_sto(n, matrix_sln, rhs, idxglo, &
+                                   this%sto%hold_buffer, h_new)
+    end do
+
+  end subroutine default_storage_fc
+
+  !> @brief Default storage FC
+  !!
+  !! Fill the specific storage and specific yield terms for cell n using the time
+  !! discretization scheme.
+  !<
+  subroutine fc_default_sto(this, n, matrix_sln, rhs, idxglo, hold_buffer, &
+                            hnew)
+    class(GwfStoType) :: this !< GwfStoType object
+    integer(I4B), intent(in) :: n !< node number
+    class(MatrixBaseType), pointer, intent(inout) :: matrix_sln !< A matrix
+    real(DP), dimension(:), intent(inout) :: rhs !< right-hand side
+    integer(I4B), dimension(:), intent(in) :: idxglo !< global index model to solution
+    type(CircularBufferType), intent(in) :: hold_buffer !< heads at the end of previous time steps
+    real(DP), dimension(:), intent(in), target :: hnew !< current heads
+    ! local
     integer(I4B) :: idiag
-    real(DP) :: tp
-    real(DP) :: bt
-    real(DP) :: coef
-    real(DP) :: thick
-    real(DP) :: saturation
-    real(DP) :: satderivative
-    real(DP) :: rrhs
+    integer(I4B) :: step_idx
+    real(DP) :: tp, bt, thick
+    real(DP) :: coef, rrhs
+    real(DP) :: saturation, satderivative
     real(DP) :: z
     real(DP) :: stor_coef
     real(DP) :: weight
-    integer(I4B) :: step_idx
-    real(DP), dimension(:), pointer :: h !< previous heads
+    real(DP), pointer :: sy
+    real(DP), dimension(:), pointer :: h
     !
-    ! -- loop through and calculate storage contribution to hcof and rhs
-    do n = 1, this%dis%nodes
-      idiag = this%dis%con%ia(n)
-      if (this%ibound(n) < 1) cycle
-      !
-      ! -- aquifer elevations and thickness
-      tp = this%dis%top(n)
-      bt = this%dis%bot(n)
-      thick = tp - bt
-      !
-      ! -- aquifer saturation
-      h => hnew
-      weight = this%time_scheme%get_weight(1)
+    idiag = this%dis%con%ia(n)
+    !
+    ! -- aquifer elevations and thickness
+    tp = this%dis%top(n)
+    bt = this%dis%bot(n)
+    thick = tp - bt
+    !
+    ! -- specific storage
+    h => hnew
+    weight = this%time_scheme%get_weight(1)
 
-      if (this%istor_coef == 0) then
-        stor_coef = this%ss(n) * thick
+    if (this%istor_coef == 0) then
+      stor_coef = this%ss(n) * thick
+    else
+      stor_coef = this%ss(n)
+    end if
+
+    if (this%iconvert(n) /= 0) then
+      saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
+      satderivative = &
+        sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
+    else
+      saturation = DONE
+      satderivative = DZERO
+    end if
+
+    if (this%iorig_ss == 0) then
+      z = bt + DHALF * thick * saturation
+    else
+      z = DZERO
+    end if
+
+    ! When this flag is set the formulation is altered.
+    ! A cell is either fully saturated or unsaturated
+    if (this%iconf_ss == 1) then
+      if (saturation == DONE) then
+        saturation = DONE
+        z = tp
       else
-        stor_coef = this%ss(n)
+        saturation = DZERO
       end if
+      satderivative = DZERO
+    end if
+    !
+    ! -- Matrix contribution for storage term
+    coef = -stor_coef * this%dis%area(n) * &
+           ((h(n) - z) * satderivative + saturation) * weight
+    call matrix_sln%add_value_pos(idxglo(idiag), coef)
+    !
+    ! -- Right-hand side contribution due to linearization
+    rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
+    rhs(n) = rhs(n) + rrhs
+
+    rrhs = -stor_coef * this%dis%area(n) * &
+           ((h(n) - z) * satderivative + saturation) * h(n) * weight
+    rhs(n) = rhs(n) + rrhs
+    !
+    ! -- Right-hand side contribution from previous time step
+    do step_idx = 1, this%time_scheme%get_time_iteration_steps()
+      h => hold_buffer%rget(step_idx)
+      weight = this%time_scheme%get_weight(step_idx + 1)
 
       if (this%iconvert(n) /= 0) then
         saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        satderivative = &
-          sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
       else
         saturation = DONE
-        satderivative = DZERO
+      end if
+
+      ! TODO: Add a ss_buffer to store previous time step sy values if integratechanges is true.
+      ! For now just use oldsy for all previous time steps when integratechanges is true.
+      if (this%integratechanges == 1) then
+        if (this%istor_coef == 0) then
+          stor_coef = this%oldss(n) * thick
+        else
+          stor_coef = this%oldss(n)
+        end if
       end if
 
       if (this%iorig_ss == 0) then
@@ -334,8 +452,6 @@ contains
         z = DZERO
       end if
 
-      ! When this flag is set the formulation is altered.
-      ! A cell is either fully saturated or unsaturated
       if (this%iconf_ss == 1) then
         if (saturation == DONE) then
           saturation = DONE
@@ -343,150 +459,53 @@ contains
         else
           saturation = DZERO
         end if
-        satderivative = DZERO
       end if
-      !
-      ! -- Matrix contribution for storage term
-      coef = -stor_coef * this%dis%area(n) * &
-             ((h(n) - z) * satderivative + saturation) * weight
 
-      idiag = this%dis%con%ia(n)
-      call matrix_sln%add_value_pos(idxglo(idiag), coef)
-      !
-      ! -- Right-hand side contribution due to linearization
       rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
       rhs(n) = rhs(n) + rrhs
-
-      rrhs = -stor_coef * this%dis%area(n) * &
-             ((h(n) - z) * satderivative + saturation) * h(n) * weight
-      rhs(n) = rhs(n) + rrhs
-      !
-      ! -- Right-hand side contribution from previous time step
-      do step_idx = 1, this%time_scheme%get_time_iteration_steps()
-        h => hold_buffer%rget(step_idx)
-        weight = this%time_scheme%get_weight(step_idx + 1)
-
-        if (this%iconvert(n) /= 0) then
-          saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        else
-          saturation = DONE
-        end if
-
-        ! TODO: Add a ss_buffer to store previous time step sy values if integratechanges is true.
-        ! For now just use oldsy for all previous time steps when integratechanges is true.
-        if (this%integratechanges == 1) then
-          if (this%istor_coef == 0) then
-            stor_coef = this%oldss(n) * thick
-          else
-            stor_coef = this%oldss(n)
-          end if
-        end if
-
-        if (this%iorig_ss == 0) then
-          z = bt + DHALF * thick * saturation
-        else
-          z = DZERO
-        end if
-
-        if (this%iconf_ss == 1) then
-          if (saturation == DONE) then
-            saturation = DONE
-            z = tp
-          else
-            saturation = DZERO
-          end if
-        end if
-
-        rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
-        rhs(n) = rhs(n) + rrhs
-      end do
     end do
-
-  end subroutine sto_fc_ss
-
-  subroutine sto_fc_sy(this, hold_buffer, hnew, matrix_sln, idxglo, rhs)
-    ! -- modules
-    ! -- dummy variables
-    class(GwfStoType) :: this !< GwfStoType object
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
-    real(DP), intent(in), dimension(:), target :: hnew !< current heads
-    class(MatrixBaseType), pointer :: matrix_sln !< A matrix
-    integer(I4B), intent(in), dimension(:) :: idxglo !< global index model to solution
-    real(DP), intent(inout), dimension(:) :: rhs !< right-hand side
-    ! -- local variables
-    real(DP) :: rrhs
-    integer(I4B) :: idiag
-    integer(I4B) :: n
-    real(DP) :: tp
-    real(DP) :: bt
-    real(DP) :: coef
-    real(DP) :: thick
-    real(DP) :: saturation
-    real(DP) :: satderivative
-    real(DP), pointer :: sy
-    real(DP) :: weight
-    integer(I4B) :: step_idx
-    real(DP), pointer, dimension(:) :: h !< previous heads
     !
-    ! -- loop through and calculate storage contribution to hcof and rhs
-    do n = 1, this%dis%nodes
-      if (this%ibound(n) < 1) cycle
-      if (this%iconvert(n) == 0) cycle
-      rrhs = DZERO
-      !
-      ! -- aquifer elevations and thickness
-      tp = this%dis%top(n)
-      bt = this%dis%bot(n)
-      thick = tp - bt
-      !
-      ! -- Matrix contribution for storage term
-      h => hnew
-      sy => this%sy(n)
-      satderivative = &
-        sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      ! satderivative = sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      weight = this%time_scheme%get_weight(1)
-      coef = -sy * this%dis%area(n) * thick * satderivative * weight
+    ! -- specific yield
+    if (this%iconvert(n) == 0) return
+    !
+    ! -- Matrix contribution for storage term
+    h => hnew
+    sy => this%sy(n)
+    satderivative = &
+      sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
+    weight = this%time_scheme%get_weight(1)
+    coef = -sy * this%dis%area(n) * thick * satderivative * weight
+    call matrix_sln%add_value_pos(idxglo(idiag), coef)
+    !
+    ! -- Right-hand side contribution due to linearization
+    saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
+    rrhs = sy * this%dis%area(n) * thick * saturation * weight
+    rhs(n) = rhs(n) + rrhs
 
-      idiag = this%dis%con%ia(n)
-      call matrix_sln%add_value_pos(idxglo(idiag), coef)
-      !
-      ! -- Right-hand side contribution due to linearization
+    rrhs = -sy * this%dis%area(n) * thick * satderivative * h(n) * weight
+    rhs(n) = rhs(n) + rrhs
+    !
+    ! -- Right-hand side contribution from previous time step(s)
+    do step_idx = 1, this%time_scheme%get_time_iteration_steps()
+      h => hold_buffer%rget(step_idx)
+      weight = this%time_scheme%get_weight(step_idx + 1)
+
+      ! TODO: Add a sy_buffer to store previous time step sy values if integratechanges is true.
+      ! For now just use oldsy for all previous time steps when integratechanges is true.
+      if (this%integratechanges == 0) then
+        sy => this%sy(n)
+      else
+        sy => this%oldsy(n)
+      end if
+
       saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-      ! saturation = sLinearSaturation(tp, bt, h(n))
       rrhs = sy * this%dis%area(n) * thick * saturation * weight
       rhs(n) = rhs(n) + rrhs
-
-      satderivative = &
-        sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      ! satderivative = sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      rrhs = -sy * this%dis%area(n) * thick * satderivative * h(n) * weight
-      rhs(n) = rhs(n) + rrhs
-      !
-      ! -- Right-hand side contribution from previous time step(s)
-      do step_idx = 1, this%time_scheme%get_time_iteration_steps()
-        h => hold_buffer%rget(step_idx)
-        weight = this%time_scheme%get_weight(step_idx + 1)
-
-        ! TODO: Add a sy_buffer to store previous time step sy values if integratechanges is true.
-        ! For now just use oldsy for all previous time steps when integratechanges is true.
-        if (this%integratechanges == 0) then
-          sy => this%sy(n)
-        else
-          sy => this%oldsy(n)
-        end if
-
-        saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        ! saturation = sLinearSaturation(tp, bt, h(n))
-
-        rrhs = sy * this%dis%area(n) * thick * saturation * weight
-        rhs(n) = rhs(n) + rrhs
-      end do
     end do
 
-  end subroutine sto_fc_sy
+  end subroutine fc_default_sto
 
-  !> @ brief Fill Newton-Raphson terms in A and right-hand side for the package
+  !> @brief Fill Newton-Raphson terms in A and right-hand side for the package
   !!
   !!  Fill the coefficient matrix and right-hand side with STO package
   !!  with Newton-Raphson terms.
@@ -496,79 +515,163 @@ contains
     ! -- dummy variables
     class(GwfStoType) :: this !< GwfStoType object
     integer(I4B), intent(in) :: kiter !< outer iteration number
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
+    type(CircularBufferType), intent(in), target :: hold_buffer !< heads at the end of previous time steps
     real(DP), intent(in), dimension(:) :: hnew !< current heads
     class(MatrixBaseType), pointer :: matrix_sln !< A matrix
     integer(I4B), intent(in), dimension(:) :: idxglo !< global index model to solution
     real(DP), intent(inout), dimension(:) :: rhs !< right-hand side
     ! -- local variables
-
-    real(DP), pointer, dimension(:) :: hold !< previous heads
+    integer(I4B) :: iform
+    real(DP), pointer, dimension(:) :: hold !< heads at the end of the previous time step
     !
     ! -- test if steady-state stress period
     if (this%iss /= 0) return
+    !
+    this%hold_buffer => hold_buffer
     hold => hold_buffer%rget(1)
     !
-    ! -- specific storage contribution
-    call this%sto_fn_ss(hold_buffer, hnew, matrix_sln, idxglo, rhs)
-    !
-    ! -- specific yield contributions
-    call this%sto_fn_sy(hold_buffer, hnew, matrix_sln, idxglo, rhs)
-
+    ! -- Each active formulation runs over all cells and adds its newton
+    !    terms; the default storage formulation is always active.
+    call this%default_form%fn(kiter, matrix_sln, rhs, idxglo, hold, hnew)
+    do iform = 1, MAX_EXT_STO_FORMS
+      if (this%sto_formulations(iform)%is_active) then
+        call this%sto_formulations(iform)%form%fn( &
+          kiter, matrix_sln, rhs, idxglo, hold, hnew)
+      end if
+    end do
+    this%hold_buffer => null()
   end subroutine sto_fn
 
-  subroutine sto_fn_ss(this, hold_buffer, hnew, matrix_sln, idxglo, rhs)
-    ! -- modules
-    ! -- dummy variables
-    class(GwfStoType) :: this !< GwfStoType object
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
-    real(DP), intent(in), dimension(:), target :: hnew !< current heads
-    class(MatrixBaseType), pointer :: matrix_sln !< A matrix
-    integer(I4B), intent(in), dimension(:) :: idxglo !< global index model to solution
-    real(DP), intent(inout), dimension(:) :: rhs !< right-hand side
-    ! -- local variables
+  !> @brief Fill newton terms for the default storage formulation
+  !!
+  !! Runs over all cells and fills the standard STO newton terms, skipping cells claimed by an
+  !! exclusive formulation. The previous heads are taken from the STO head
+  !! buffer instead of h_old.
+  !<
+  subroutine default_storage_fn(this, kiter, matrix_sln, rhs, &
+                                idxglo, h_old, h_new)
+    class(DefaultStorageFormulationType), intent(inout) :: this !< default formulation
+    integer(I4B), intent(in) :: kiter !< outer iteration number
+    class(MatrixBaseType), pointer, intent(inout) :: matrix_sln !< A matrix
+    real(DP), dimension(:), intent(inout) :: rhs !< right-hand side
+    integer(I4B), dimension(:), intent(in) :: idxglo !< global index model to solution
+    real(DP), dimension(:), intent(in) :: h_old !< previous heads (unused)
+    real(DP), dimension(:), intent(in) :: h_new !< current heads
+    ! local
     integer(I4B) :: n
+
+    do n = 1, this%sto%dis%nodes
+      if (this%sto%ibound(n) <= 0) cycle
+      ! skip cells claimed by an exclusive formulation
+      if (this%sto%iformulation(n) /= DEFAULT_STORAGE) cycle
+      call this%sto%fn_default_sto(n, matrix_sln, rhs, idxglo, &
+                                   this%sto%hold_buffer, h_new)
+    end do
+
+  end subroutine default_storage_fn
+
+  !> @brief Default storage FN
+  !!
+  !! Fill the specific storage and specific yield newton terms for cell n using the time
+  !! discretization scheme.
+  !<
+  subroutine fn_default_sto(this, n, matrix_sln, rhs, idxglo, hold_buffer, &
+                            hnew)
+    class(GwfStoType) :: this !< GwfStoType object
+    integer(I4B), intent(in) :: n !< node number
+    class(MatrixBaseType), pointer, intent(inout) :: matrix_sln !< A matrix
+    real(DP), dimension(:), intent(inout) :: rhs !< right-hand side
+    integer(I4B), dimension(:), intent(in) :: idxglo !< global index model to solution
+    type(CircularBufferType), intent(in) :: hold_buffer !< heads at the end of previous time steps
+    real(DP), dimension(:), intent(in), target :: hnew !< current heads
+    ! local
     integer(I4B) :: idiag
-    real(DP) :: tp
-    real(DP) :: bt
-    real(DP) :: coef
-    real(DP) :: thick
-    real(DP) :: saturation
-    real(DP) :: satderivative
-    real(DP) :: rrhs
+    integer(I4B) :: step_idx
+    real(DP) :: tp, bt, thick
+    real(DP) :: coef, rrhs
+    real(DP) :: saturation, satderivative
     real(DP) :: z
     real(DP) :: stor_coef
     real(DP) :: weight
-    integer(I4B) :: step_idx
-    real(DP), dimension(:), pointer :: h !< previous heads
+    real(DP), pointer :: sy
+    real(DP), dimension(:), pointer :: h
     !
-    ! -- loop through and calculate storage contribution to hcof and rhs
-    do n = 1, this%dis%nodes
-      idiag = this%dis%con%ia(n)
-      if (this%ibound(n) < 1) cycle
-      !
-      ! -- aquifer elevations and thickness
-      tp = this%dis%top(n)
-      bt = this%dis%bot(n)
-      thick = tp - bt
-      !
-      ! -- aquifer saturation
-      h => hnew
-      weight = this%time_scheme%get_weight(1)
+    idiag = this%dis%con%ia(n)
+    !
+    ! -- aquifer elevations and thickness
+    tp = this%dis%top(n)
+    bt = this%dis%bot(n)
+    thick = tp - bt
+    !
+    ! -- specific storage
+    h => hnew
+    weight = this%time_scheme%get_weight(1)
 
-      if (this%istor_coef == 0) then
-        stor_coef = this%ss(n) * thick
+    if (this%istor_coef == 0) then
+      stor_coef = this%ss(n) * thick
+    else
+      stor_coef = this%ss(n)
+    end if
+
+    if (this%iconvert(n) /= 0) then
+      saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
+      satderivative = &
+        sQuadraticSaturationDerivative(tp, bt, h(n), this%satomega)
+    else
+      saturation = DONE
+      satderivative = DZERO
+    end if
+
+    if (this%iorig_ss == 0) then
+      z = bt + DHALF * thick * saturation
+    else
+      z = DZERO
+    end if
+
+    ! When this flag is set the formulation is altered.
+    ! A cell is either fully saturated or unsaturated
+    if (this%iconf_ss == 1) then
+      if (saturation == DONE) then
+        saturation = DONE
+        z = tp
       else
-        stor_coef = this%ss(n)
+        saturation = DZERO
       end if
+      satderivative = DZERO
+    end if
+    !
+    ! -- Matrix contribution for storage term
+    coef = -stor_coef * this%dis%area(n) * &
+           ((h(n) - z) * satderivative + saturation) * weight
+    call matrix_sln%add_value_pos(idxglo(idiag), coef)
+    !
+    ! -- Right-hand side contribution due to linearization
+    rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
+    rhs(n) = rhs(n) + rrhs
+
+    rrhs = -stor_coef * this%dis%area(n) * &
+           ((h(n) - z) * satderivative + saturation) * h(n) * weight
+    rhs(n) = rhs(n) + rrhs
+    !
+    ! -- Right-hand side contribution from previous time step
+    do step_idx = 1, this%time_scheme%get_time_iteration_steps()
+      h => hold_buffer%rget(step_idx)
+      weight = this%time_scheme%get_weight(step_idx + 1)
 
       if (this%iconvert(n) /= 0) then
         saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        satderivative = &
-          sQuadraticSaturationDerivative(tp, bt, h(n), this%satomega)
       else
         saturation = DONE
-        satderivative = DZERO
+      end if
+
+      ! TODO: Add a ss_buffer to store previous time step sy values if integratechanges is true.
+      ! For now just use oldsy for all previous time steps when integratechanges is true.
+      if (this%integratechanges == 1) then
+        if (this%istor_coef == 0) then
+          stor_coef = this%oldss(n) * thick
+        else
+          stor_coef = this%oldss(n)
+        end if
       end if
 
       if (this%iorig_ss == 0) then
@@ -577,8 +680,6 @@ contains
         z = DZERO
       end if
 
-      ! When this flag is set the formulation is altered.
-      ! A cell is either fully saturated or unsaturated
       if (this%iconf_ss == 1) then
         if (saturation == DONE) then
           saturation = DONE
@@ -586,232 +687,239 @@ contains
         else
           saturation = DZERO
         end if
-        satderivative = DZERO
       end if
-      !
-      ! -- Matrix contribution for storage term
-      coef = -stor_coef * this%dis%area(n) * &
-             ((h(n) - z) * satderivative + saturation) * weight
 
-      idiag = this%dis%con%ia(n)
-      call matrix_sln%add_value_pos(idxglo(idiag), coef)
-      !
-      ! -- Right-hand side contribution due to linearization
       rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
       rhs(n) = rhs(n) + rrhs
-
-      rrhs = -stor_coef * this%dis%area(n) * &
-             ((h(n) - z) * satderivative + saturation) * h(n) * weight
-      rhs(n) = rhs(n) + rrhs
-      !
-      ! -- Right-hand side contribution from previous time step
-      do step_idx = 1, this%time_scheme%get_time_iteration_steps()
-        h => hold_buffer%rget(step_idx)
-        weight = this%time_scheme%get_weight(step_idx + 1)
-
-        if (this%iconvert(n) /= 0) then
-          saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        else
-          saturation = DONE
-        end if
-
-        ! TODO: Add a ss_buffer to store previous time step sy values if integratechanges is true.
-        ! For now just use oldsy for all previous time steps when integratechanges is true.
-        if (this%integratechanges == 1) then
-          if (this%istor_coef == 0) then
-            stor_coef = this%oldss(n) * thick
-          else
-            stor_coef = this%oldss(n)
-          end if
-        end if
-
-        if (this%iorig_ss == 0) then
-          z = bt + DHALF * thick * saturation
-        else
-          z = DZERO
-        end if
-
-        if (this%iconf_ss == 1) then
-          if (saturation == DONE) then
-            saturation = DONE
-            z = tp
-          else
-            saturation = DZERO
-          end if
-        end if
-
-        rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
-        rhs(n) = rhs(n) + rrhs
-      end do
     end do
-
-  end subroutine sto_fn_ss
-
-  subroutine sto_fn_sy(this, hold_buffer, hnew, matrix_sln, idxglo, rhs)
-    ! -- modules
-    ! -- dummy variables
-    class(GwfStoType) :: this !< GwfStoType object
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
-    real(DP), intent(in), dimension(:), target :: hnew !< current heads
-    class(MatrixBaseType), pointer :: matrix_sln !< A matrix
-    integer(I4B), intent(in), dimension(:) :: idxglo !< global index model to solution
-    real(DP), intent(inout), dimension(:) :: rhs !< right-hand side
-    ! -- local variables
-    real(DP) :: rrhs
-    integer(I4B) :: idiag
-    integer(I4B) :: n
-    real(DP) :: tp
-    real(DP) :: bt
-    real(DP) :: coef
-    real(DP) :: thick
-    real(DP) :: saturation
-    real(DP) :: satderivative
-    real(DP), pointer :: sy
-    real(DP) :: weight
-    integer(I4B) :: step_idx
-    real(DP), pointer, dimension(:) :: h !< previous heads
     !
-    ! -- loop through and calculate storage contribution to hcof and rhs
-    do n = 1, this%dis%nodes
-      if (this%ibound(n) < 1) cycle
-      if (this%iconvert(n) == 0) cycle
-      rrhs = DZERO
-      !
-      ! -- aquifer elevations and thickness
-      tp = this%dis%top(n)
-      bt = this%dis%bot(n)
-      thick = tp - bt
-      !
-      ! -- Matrix contribution for storage term
-      h => hnew
-      sy => this%sy(n)
-      satderivative = &
-        sQuadraticSaturationDerivative(tp, bt, h(n), this%satomega)
-      ! satderivative = sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      weight = this%time_scheme%get_weight(1)
-      coef = -sy * this%dis%area(n) * thick * satderivative * weight
+    ! -- specific yield
+    if (this%iconvert(n) == 0) return
+    !
+    ! -- Matrix contribution for storage term
+    h => hnew
+    sy => this%sy(n)
+    satderivative = &
+      sQuadraticSaturationDerivative(tp, bt, h(n), this%satomega)
+    weight = this%time_scheme%get_weight(1)
+    coef = -sy * this%dis%area(n) * thick * satderivative * weight
+    call matrix_sln%add_value_pos(idxglo(idiag), coef)
+    !
+    ! -- Right-hand side contribution due to linearization
+    saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
+    rrhs = sy * this%dis%area(n) * thick * saturation * weight
+    rhs(n) = rhs(n) + rrhs
 
-      idiag = this%dis%con%ia(n)
-      call matrix_sln%add_value_pos(idxglo(idiag), coef)
-      !
-      ! -- Right-hand side contribution due to linearization
+    rrhs = -sy * this%dis%area(n) * thick * satderivative * h(n) * weight
+    rhs(n) = rhs(n) + rrhs
+    !
+    ! -- Right-hand side contribution from previous time step(s)
+    do step_idx = 1, this%time_scheme%get_time_iteration_steps()
+      h => hold_buffer%rget(step_idx)
+      weight = this%time_scheme%get_weight(step_idx + 1)
+
+      ! TODO: Add a sy_buffer to store previous time step sy values if integratechanges is true.
+      ! For now just use oldsy for all previous time steps when integratechanges is true.
+      if (this%integratechanges == 0) then
+        sy => this%sy(n)
+      else
+        sy => this%oldsy(n)
+      end if
+
       saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-      ! saturation = sLinearSaturation(tp, bt, h(n))
       rrhs = sy * this%dis%area(n) * thick * saturation * weight
       rhs(n) = rhs(n) + rrhs
-
-      satderivative = &
-        sQuadraticSaturationDerivative(tp, bt, h(n), this%satomega)
-      ! satderivative = sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      rrhs = -sy * this%dis%area(n) * thick * satderivative * h(n) * weight
-      rhs(n) = rhs(n) + rrhs
-      !
-      ! -- Right-hand side contribution from previous time step(s)
-      do step_idx = 1, this%time_scheme%get_time_iteration_steps()
-        h => hold_buffer%rget(step_idx)
-        weight = this%time_scheme%get_weight(step_idx + 1)
-
-        ! TODO: Add a sy_buffer to store previous time step sy values if integratechanges is true.
-        ! For now just use oldsy for all previous time steps when integratechanges is true.
-        if (this%integratechanges == 0) then
-          sy => this%sy(n)
-        else
-          sy => this%oldsy(n)
-        end if
-
-        saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        ! saturation = sLinearSaturation(tp, bt, h(n))
-
-        rrhs = sy * this%dis%area(n) * thick * saturation * weight
-        rhs(n) = rhs(n) + rrhs
-      end do
     end do
 
-  end subroutine sto_fn_sy
+  end subroutine fn_default_sto
 
-  !> @ brief Calculate flows for package
+  !> @brief Calculate flows for package
   !!
   !!  Flow calculation for the STO package components. Components include
   !!  specific storage and specific yield storage.
   !!
   !<
   subroutine sto_cq(this, flowja, hnew, hold_buffer)
-    ! -- modules
     ! -- dummy variables
     class(GwfStoType) :: this !< GwfStoType object
     real(DP), dimension(:), contiguous, intent(inout) :: flowja !< connection flows
     real(DP), dimension(:), contiguous, intent(in) :: hnew !< current head
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
-    ! local variables
-
-    !
-    ! -- specific storage contribution
-    call this%sto_cq_ss(flowja, hnew, hold_buffer)
-    !
-    ! -- specific yield contributions
-    call this%sto_cq_sy(flowja, hnew, hold_buffer)
-
-  end subroutine sto_cq
-
-  subroutine sto_cq_ss(this, flowja, hnew, hold_buffer)
-    ! -- modules
-    ! -- dummy variables
-    class(GwfStoType) :: this !< GwfStoType object
-    real(DP), dimension(:), contiguous, intent(inout) :: flowja !< connection flows
-    real(DP), dimension(:), contiguous, intent(in), target :: hnew !< current head
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
+    type(CircularBufferType), intent(in), target :: hold_buffer !< heads at the end of previous time steps
     ! -- local variables
     integer(I4B) :: n
-    integer(I4B) :: idiag
-    real(DP) :: rate
-    real(DP) :: tp
-    real(DP) :: bt
-    real(DP) :: coef
-    real(DP) :: thick
-    real(DP) :: saturation
-    real(DP) :: satderivative
-    real(DP) :: rrhs
-    real(DP) :: z
-    real(DP) :: stor_coef
-    real(DP), pointer, dimension(:), contiguous :: h
-    real(DP) :: weight
-    integer(I4B) :: step_idx
+    integer(I4B) :: iform
+    real(DP), pointer, dimension(:) :: hold !< heads at the end of the previous time step
     !
-    ! -- initialize strg arrays
+    ! -- reset storage rates
     do n = 1, this%dis%nodes
       this%strgss(n) = DZERO
+      this%strgsy(n) = DZERO
     end do
     !
-    ! -- Set strt to zero or calculate terms if not steady-state stress period
-    if (this%iss /= 0) return
+    if (this%iss == 1) return !< no storage for steady state period
     !
-    ! -- Calculate storage change
-    do n = 1, this%dis%nodes
-      if (this%ibound(n) <= 0) cycle
-
-      h => hnew
-      weight = this%time_scheme%get_weight(1)
-
-      rate = DZERO
-      ! -- aquifer elevations and thickness
-      tp = this%dis%top(n)
-      bt = this%dis%bot(n)
-      thick = tp - bt
-      !
-      ! -- calculate saturation and saturation derivative for current head
-      if (this%istor_coef == 0) then
-        stor_coef = this%ss(n) * thick
-      else
-        stor_coef = this%ss(n)
+    this%hold_buffer => hold_buffer
+    hold => hold_buffer%rget(1)
+    !
+    ! -- Each active formulation runs over all cells and adds its storage
+    !    change; the default storage formulation is always active.
+    call this%default_form%cq(flowja, hnew, hold)
+    do iform = 1, MAX_EXT_STO_FORMS
+      if (this%sto_formulations(iform)%is_active) then
+        call this%sto_formulations(iform)%form%cq(flowja, hnew, hold)
       end if
+    end do
+    this%hold_buffer => null()
+  end subroutine sto_cq
+
+  !> @brief Calculate flows for the default storage formulation
+  !!
+  !! Runs over all cells and stores the standard STO change in storage,
+  !! skipping cells claimed by an exclusive formulation. The previous heads
+  !! are taken from the STO head buffer instead of h_old.
+  !<
+  subroutine default_storage_cq(this, flowja, h_new, h_old)
+    class(DefaultStorageFormulationType), intent(inout) :: this !< default formulation
+    real(DP), dimension(:), intent(inout) :: flowja !< connection flows
+    real(DP), dimension(:), intent(in) :: h_new !< current head
+    real(DP), dimension(:), intent(in) :: h_old !< previous head (unused)
+    ! local
+    integer(I4B) :: n
+
+    do n = 1, this%sto%dis%nodes
+      if (this%sto%ibound(n) <= 0) cycle
+      ! skip cells claimed by an exclusive formulation
+      if (this%sto%iformulation(n) /= DEFAULT_STORAGE) cycle
+      call this%sto%cq_default_sto(n, flowja, h_new, this%sto%hold_buffer)
+    end do
+
+  end subroutine default_storage_cq
+
+  !> @brief The default formulation uses the claim mask, not is_active
+  !<
+  function default_storage_is_active(this, n) result(is_active)
+    class(DefaultStorageFormulationType), intent(inout) :: this !< default formulation
+    integer(I4B), intent(in) :: n !< node number
+    logical(LGP) :: is_active !< always false for the default formulation
+    is_active = .false.
+  end function default_storage_is_active
+
+  !> @brief Default storage budget is handled directly by sto_bd
+  !<
+  subroutine default_storage_bd(this, isuppress_output, model_budget)
+    use BudgetModule, only: BudgetType
+    class(DefaultStorageFormulationType), intent(inout) :: this !< default formulation
+    integer(I4B), intent(in) :: isuppress_output !< flag to suppress model output
+    type(BudgetType), intent(inout) :: model_budget !< model budget object
+  end subroutine default_storage_bd
+
+  !> @brief Default storage flows are saved directly by sto_save_model_flows
+  !<
+  subroutine default_storage_save_flows(this, iprint, ibinun)
+    class(DefaultStorageFormulationType), intent(inout) :: this !< default formulation
+    integer(I4B), intent(in) :: iprint !< print flag
+    integer(I4B), intent(in) :: ibinun !< cell-by-cell file unit number
+  end subroutine default_storage_save_flows
+
+  !> @brief Standard flow calculation for the storage
+  !!
+  !! Calculate the specific storage and specific yield rates for cell n
+  !! using the time discretization scheme.
+  !<
+  subroutine cq_default_sto(this, n, flowja, hnew, hold_buffer)
+    class(GwfStoType), intent(inout) :: this !< GwfStoType object
+    integer(I4B), intent(in) :: n !< node number
+    real(DP), dimension(:), intent(inout) :: flowja !< connection flows
+    real(DP), dimension(:), intent(in), target :: hnew !< current head
+    type(CircularBufferType), intent(in) :: hold_buffer !< heads at the end of previous time steps
+    ! local
+    integer(I4B) :: idiag
+    integer(I4B) :: step_idx
+    real(DP) :: rate
+    real(DP) :: tp, bt, thick
+    real(DP) :: coef, rrhs
+    real(DP) :: saturation, satderivative
+    real(DP) :: z
+    real(DP) :: stor_coef
+    real(DP) :: weight
+    real(DP), pointer :: sy
+    real(DP), dimension(:), pointer :: h
+    !
+    idiag = this%dis%con%ia(n)
+    !
+    ! -- aquifer elevations and thickness
+    tp = this%dis%top(n)
+    bt = this%dis%bot(n)
+    thick = tp - bt
+    !
+    ! -- specific storage
+    h => hnew
+    weight = this%time_scheme%get_weight(1)
+    rate = DZERO
+
+    if (this%istor_coef == 0) then
+      stor_coef = this%ss(n) * thick
+    else
+      stor_coef = this%ss(n)
+    end if
+
+    if (this%iconvert(n) /= 0) then
+      saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
+      satderivative = &
+        sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
+    else
+      saturation = DONE
+      satderivative = DZERO
+    end if
+
+    if (this%iorig_ss == 0) then
+      z = bt + DHALF * thick * saturation
+    else
+      z = DZERO
+    end if
+
+    ! When this flag is set the formulation is altered.
+    ! A cell is either fully saturated or unsaturated
+    if (this%iconf_ss == 1) then
+      if (saturation == DONE) then
+        saturation = DONE
+        z = tp
+      else
+        saturation = DZERO
+      end if
+      satderivative = DZERO
+    end if
+    !
+    ! -- Matrix contribution for storage term
+    coef = -stor_coef * this%dis%area(n) * &
+           ((h(n) - z) * satderivative + saturation) * weight
+    rate = rate + coef * h(n)
+    !
+    ! -- Right-hand side contribution due to linearization
+    rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
+    rate = rate - rrhs
+
+    rrhs = -stor_coef * this%dis%area(n) * &
+           ((h(n) - z) * satderivative + saturation) * h(n) * weight
+    rate = rate - rrhs
+    !
+    ! -- Right-hand side contribution from previous time step
+    do step_idx = 1, this%time_scheme%get_time_iteration_steps()
+      h => hold_buffer%rget(step_idx)
+      weight = this%time_scheme%get_weight(step_idx + 1)
 
       if (this%iconvert(n) /= 0) then
         saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        satderivative = &
-          sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
       else
         saturation = DONE
-        satderivative = DZERO
+      end if
+
+      if (this%integratechanges == 1) then
+        if (this%istor_coef == 0) then
+          stor_coef = this%oldss(n) * thick
+        else
+          stor_coef = this%oldss(n)
+        end if
       end if
 
       if (this%iorig_ss == 0) then
@@ -820,8 +928,6 @@ contains
         z = DZERO
       end if
 
-      ! When this flag is set the formulation is altered.
-      ! A cell is either fully saturated or unsaturated
       if (this%iconf_ss == 1) then
         if (saturation == DONE) then
           saturation = DONE
@@ -829,162 +935,61 @@ contains
         else
           saturation = DZERO
         end if
-        satderivative = DZERO
       end if
 
-      !
-      ! -- Matrix contribution for storage term
-      coef = -stor_coef * this%dis%area(n) * &
-             ((h(n) - z) * satderivative + saturation) * weight
-      rate = rate + coef * h(n)
-      !
-      ! -- Right-hand side contribution due to linearization
       rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
       rate = rate - rrhs
-
-      rrhs = -stor_coef * this%dis%area(n) * &
-             ((h(n) - z) * satderivative + saturation) * h(n) * weight
-      rate = rate - rrhs
-      !
-      ! -- Right-hand side contribution from previous time step
-      do step_idx = 1, this%time_scheme%get_time_iteration_steps()
-        h => hold_buffer%rget(step_idx)
-        weight = this%time_scheme%get_weight(step_idx + 1)
-
-        if (this%iconvert(n) /= 0) then
-          saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        else
-          saturation = DONE
-        end if
-
-        if (this%integratechanges == 1) then
-          if (this%istor_coef == 0) then
-            stor_coef = this%oldss(n) * thick
-          else
-            stor_coef = this%oldss(n)
-          end if
-        end if
-
-        if (this%iorig_ss == 0) then
-          z = bt + DHALF * thick * saturation
-        else
-          z = DZERO
-        end if
-
-        if (this%iconf_ss == 1) then
-          if (saturation == DONE) then
-            saturation = DONE
-            z = tp
-          else
-            saturation = DZERO
-          end if
-        end if
-
-        rrhs = stor_coef * this%dis%area(n) * saturation * (h(n) - z) * weight
-        rate = rate - rrhs
-      end do
-      !
-      ! -- save rate
-      this%strgss(n) = rate
-      !
-      ! -- add storage term to flowja
-      idiag = this%dis%con%ia(n)
-      flowja(idiag) = flowja(idiag) + rate
     end do
-
-  end subroutine sto_cq_ss
-
-  subroutine sto_cq_sy(this, flowja, hnew, hold_buffer)
-    ! -- modules
-    ! -- dummy variables
-    class(GwfStoType) :: this !< GwfStoType object
-    real(DP), dimension(:), contiguous, intent(inout) :: flowja !< connection flows
-    type(CircularBufferType), intent(in) :: hold_buffer !< concentration at end of second last time step
-    real(DP), dimension(:), contiguous, intent(in), target :: hnew !< current head
-    ! -- local variables
-    integer(I4B) :: n
-    integer(I4B) :: idiag
-    real(DP) :: tp
-    real(DP) :: bt
-    real(DP) :: rate
-    real(DP) :: rrhs
-    real(DP) :: coef
-    real(DP) :: thick
-    real(DP) :: saturation
-    real(DP) :: satderivative
-    real(DP), pointer :: sy
-    real(DP), pointer, dimension(:), contiguous :: h
-    real(DP) :: weight
-    integer(I4B) :: step_idx
     !
-    ! -- initialize strg arrays
-    do n = 1, this%dis%nodes
-      this%strgsy(n) = DZERO
-    end do
-
-    if (this%iss == 1) return
+    ! -- save rate and add storage term to flowja
+    this%strgss(n) = rate
+    flowja(idiag) = flowja(idiag) + rate
     !
-    ! -- Calculate storage change
-    do n = 1, this%dis%nodes
-      if (this%ibound(n) < 1) cycle
-      if (this%iconvert(n) == 0) cycle
+    ! -- specific yield
+    if (this%iconvert(n) == 0) return
+    !
+    h => hnew
+    weight = this%time_scheme%get_weight(1)
+    rate = DZERO
+    !
+    ! -- Matrix contribution for storage term
+    sy => this%sy(n)
+    satderivative = &
+      sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
+    coef = -sy * this%dis%area(n) * thick * satderivative * weight
+    rate = rate + coef * h(n)
+    !
+    ! -- Right-hand side contribution due to linearization
+    saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
+    rrhs = sy * this%dis%area(n) * thick * saturation * weight
+    rate = rate - rrhs
 
-      h => hnew
-      weight = this%time_scheme%get_weight(1)
+    rrhs = -sy * this%dis%area(n) * thick * satderivative * h(n) * weight
+    rate = rate - rrhs
+    !
+    ! -- Right-hand side contribution from previous time step(s)
+    do step_idx = 1, this%time_scheme%get_time_iteration_steps()
+      h => hold_buffer%rget(step_idx)
+      weight = this%time_scheme%get_weight(step_idx + 1)
 
-      rrhs = DZERO
-      rate = DZERO
-      idiag = this%dis%con%ia(n)
-      !
-      ! -- aquifer elevations and thickness
-      tp = this%dis%top(n)
-      bt = this%dis%bot(n)
-      thick = tp - bt
-      !
-      ! -- Matrix contribution for storage term
-      sy => this%sy(n)
-      satderivative = &
-        sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      coef = -sy * this%dis%area(n) * thick * satderivative * weight
+      if (this%integratechanges == 0) then
+        sy => this%sy(n)
+      else
+        sy => this%oldsy(n)
+      end if
 
-      rate = rate + coef * h(n)
-      !
-      ! -- Right-hand side contribution due to linearization
       saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
       rrhs = sy * this%dis%area(n) * thick * saturation * weight
       rate = rate - rrhs
-
-      satderivative = &
-        sLinearSaturationDerivative(tp, bt, h(n), this%satomega)
-      rrhs = -sy * this%dis%area(n) * thick * satderivative * h(n) * weight
-      rate = rate - rrhs
-      !
-      ! -- Right-hand side contribution from previous time step(s)
-      do step_idx = 1, this%time_scheme%get_time_iteration_steps()
-        h => hold_buffer%rget(step_idx)
-        weight = this%time_scheme%get_weight(step_idx + 1)
-
-        if (this%integratechanges == 0) then
-          sy => this%sy(n)
-        else
-          sy => this%oldsy(n)
-        end if
-
-        saturation = sQuadraticSaturation(tp, bt, h(n), this%satomega)
-        rrhs = sy * this%dis%area(n) * thick * saturation * weight
-        rate = rate - rrhs
-      end do
-
-      this%strgsy(n) = rate
-      !
-      ! -- add storage term to flowja
-      idiag = this%dis%con%ia(n)
-      flowja(idiag) = flowja(idiag) + rate
     end do
+    !
+    ! -- save rate and add storage term to flowja
+    this%strgsy(n) = rate
+    flowja(idiag) = flowja(idiag) + rate
 
-  end subroutine sto_cq_sy
+  end subroutine cq_default_sto
 
-  !> @ brief Model budget calculation for package
+  !> @brief Model budget calculation for package
   !!
   !!  Budget calculation for the STO package components. Components include
   !!  specific storage and specific yield storage.
@@ -999,15 +1004,23 @@ contains
     integer(I4B), intent(in) :: isuppress_output !< flag to suppress model output
     type(BudgetType), intent(inout) :: model_budget !< model budget object
     ! -- local variables
+    integer(I4B) :: i
     real(DP) :: rin
     real(DP) :: rout
+    !
+    ! -- Add external storage rates to model budget
+    do i = 1, MAX_EXT_STO_FORMS
+      if (this%sto_formulations(i)%is_active) then
+        call this%sto_formulations(i)%form%bd(isuppress_output, model_budget)
+      end if
+    end do
     !
     ! -- Add confined storage rates to model budget
     call rate_accumulator(this%strgss, rin, rout)
     call model_budget%addentry(rin, rout, delt, budtxt(1), &
                                isuppress_output, '         STORAGE')
     !
-    ! -- Add unconfined storage rates to model budget
+    ! -- Add unconfined storage rates to model budget (TODO_UZR: extension as a separate entry?)
     if (this%iusesy == 1) then
       call rate_accumulator(this%strgsy, rin, rout)
       call model_budget%addentry(rin, rout, delt, budtxt(2), &
@@ -1015,7 +1028,7 @@ contains
     end if
   end subroutine sto_bd
 
-  !> @ brief Save model flows for package
+  !> @brief Save model flows for package
   !!
   !!  Save cell-by-cell budget terms for the STO package.
   !!
@@ -1026,6 +1039,7 @@ contains
     integer(I4B), intent(in) :: icbcfl !< flag to output budget data
     integer(I4B), intent(in) :: icbcun !< cell-by-cell file unit number
     ! -- local variables
+    integer(I4B) :: iform
     integer(I4B) :: ibinun
     integer(I4B) :: iprint, nvaluesp, nwidthp
     character(len=1) :: cdatafmp = ' ', editdesc = ' '
@@ -1046,6 +1060,13 @@ contains
       iprint = 0
       dinact = DZERO
       !
+      ! -- external formulations first
+      do iform = 1, MAX_EXT_STO_FORMS
+        if (this%sto_formulations(iform)%is_active) then
+          call this%sto_formulations(iform)%form%save_flows(iprint, ibinun)
+        end if
+      end do
+      !
       ! -- storage(ss)
       call this%dis%record_array(this%strgss, this%iout, iprint, -ibinun, &
                                  budtxt(1), cdatafmp, nvaluesp, &
@@ -1060,7 +1081,7 @@ contains
     end if
   end subroutine sto_save_model_flows
 
-  !> @ brief Deallocate package memory
+  !> @brief Deallocate package memory
   !!
   !!  Deallocate STO package scalars and arrays.
   !!
@@ -1084,6 +1105,13 @@ contains
       call mem_deallocate(this%sy)
       call mem_deallocate(this%strgss)
       call mem_deallocate(this%strgsy)
+      call mem_deallocate(this%iformulation)
+      !
+      ! -- deallocate the default storage formulation
+      if (associated(this%default_form)) then
+        deallocate (this%default_form)
+        this%default_form => null()
+      end if
       !
       ! -- deallocate TVS arrays
       if (associated(this%oldss)) then
@@ -1111,7 +1139,7 @@ contains
     call this%NumericalPackageType%da()
   end subroutine sto_da
 
-  !> @ brief Allocate scalars
+  !> @brief Allocate scalars
   !!
   !! Allocate and initialize scalars for the STO package. The base numerical
   !! package allocate scalars method is also called.
@@ -1148,7 +1176,7 @@ contains
     this%itimescheme = IZERO
   end subroutine allocate_scalars
 
-  !> @ brief Allocate package arrays
+  !> @brief Allocate package arrays
   !!
   !!  Allocate and initialize STO package arrays.
   !!
@@ -1168,6 +1196,7 @@ contains
     call mem_allocate(this%sy, nodes, 'SY', this%memoryPath)
     call mem_allocate(this%strgss, nodes, 'STRGSS', this%memoryPath)
     call mem_allocate(this%strgsy, nodes, 'STRGSY', this%memoryPath)
+    call mem_allocate(this%iformulation, nodes, 'IFORM', this%memoryPath)
     !
     ! -- set input context pointers
     if (this%inunit > 0) then
@@ -1189,10 +1218,19 @@ contains
           this%oldsy(n) = DZERO
         end if
       end if
+
+      this%iformulation(n) = DEFAULT_STORAGE
     end do
+    !
+    ! -- create the default storage formulation and point it at this package
+    allocate (DefaultStorageFormulationType :: this%default_form)
+    select type (form => this%default_form)
+    type is (DefaultStorageFormulationType)
+      form%sto => this
+    end select
   end subroutine allocate_arrays
 
-  !> @ brief Source input options for package
+  !> @brief Source input options for package
   !!
   !!  Source options block parameters for STO package.
   !!
@@ -1268,7 +1306,7 @@ contains
     end if
   end subroutine source_options
 
-  !> @ brief Log found options for package
+  !> @brief Log found options for package
   !!
   !!  Log options block for STO package.
   !!
@@ -1322,7 +1360,7 @@ contains
     write (this%iout, '(1x,a)') 'END OF STORAGE OPTIONS'
   end subroutine log_options
 
-  !> @ brief Source input data for package
+  !> @brief Source input data for package
   !!
   !!  Source griddata block parameters for STO package.
   !!
@@ -1417,7 +1455,7 @@ contains
     end do
   end subroutine source_data
 
-  !> @ brief Save old storage property values
+  !> @brief Save old storage property values
   !!
   !!  Save ss and sy values from the previous time step for use with storage
   !!  integration when integratechanges is non-zero.
@@ -1451,5 +1489,15 @@ contains
       end do
     end if
   end subroutine save_old_ss_sy
+
+  subroutine add_sto_formulation(this, sto_form, form_id)
+    class(GwfStoType), intent(inout) :: this !< this NPF instance
+    class(GwfStoFormulationType), pointer :: sto_form !< the alternative storage calculator
+    integer(I4B) :: form_id !< the id for the flow formulation
+
+    this%sto_formulations(form_id)%is_active = .true.
+    this%sto_formulations(form_id)%form => sto_form
+
+  end subroutine add_sto_formulation
 
 end module GwfStoModule

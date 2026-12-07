@@ -271,7 +271,7 @@ contains
     class(MatrixBaseType), pointer :: matrix_sln
     ! -- local
     integer(I4B) :: i, n, ipos
-    real(DP) :: cond, bhead, qghb
+    real(DP) :: qghb
     !
     ! -- pakmvrobj fc
     if (this%imover == 1) then
@@ -287,12 +287,14 @@ contains
       call matrix_sln%add_value_pos(idxglo(ipos), this%hcof(i))
       !
       ! -- If mover is active and this boundary is discharging,
-      !    store available water (as positive value).
-      bhead = this%bhead(i)
-      if (this%imover == 1 .and. this%xnew(n) > bhead) then
-        cond = this%cond_mult(i)
-        qghb = cond * (this%xnew(n) - bhead)
-        call this%pakmvrobj%accumulate_qformvr(i, qghb)
+      !    store available water (as positive value). Use the assembled
+      !    coefficients so terms added to hcof and rhs after ghb_cf, such
+      !    as the BUY density terms, are included.
+      if (this%imover == 1) then
+        qghb = this%rhs(i) - this%hcof(i) * this%xnew(n)
+        if (qghb > DZERO) then
+          call this%pakmvrobj%accumulate_qformvr(i, qghb)
+        end if
       end if
     end do
   end subroutine ghb_fc
@@ -367,7 +369,7 @@ contains
     !
     ! -- store backup copy of conductance values
     do n = 1, this%nbound
-      this%condinput(n) = this%cond_mult(n)
+      this%condinput(n) = this%cond(n)
     end do
   end subroutine ghb_store_user_cond
 
@@ -387,6 +389,9 @@ contains
     else
       cond = this%cond(row)
     end if
+    !
+    ! -- apply the viscosity ratio
+    if (this%ivsc == 1) cond = cond * this%viscratio(row)
   end function cond_mult
 
   !> @brief Return requested boundary value
@@ -405,7 +410,11 @@ contains
     case (1)
       bndval = this%bhead(row)
     case (2)
-      bndval = this%cond_mult(row)
+      ! input conductance with the AUXMULTCOL multiplier
+      bndval = this%cond(row)
+      if (this%iauxmultcol > 0) then
+        bndval = bndval * this%auxvar(this%iauxmultcol, row)
+      end if
     case default
       errmsg = 'Programming error. GHB bound value requested column '&
                &'outside range of ncolbnd (2).'

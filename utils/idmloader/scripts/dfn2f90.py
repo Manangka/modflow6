@@ -1,4 +1,5 @@
 import argparse
+import re
 import textwrap
 from collections import Counter
 from dataclasses import dataclass
@@ -88,7 +89,7 @@ class Param:
     @property
     def varname(self) -> str:
         """Full Fortran variable name for this parameter definition."""
-        if self.block_qualified:
+        if self.block_qualified and self.block.upper() != "PERIOD":
             return (
                 f"{self.component.lower()}"
                 f"{self.subcomponent.lower()}"
@@ -104,7 +105,7 @@ class Param:
     @property
     def found_name(self) -> str:
         """Field name used in the ParamFoundType derived type."""
-        if self.block_qualified:
+        if self.block_qualified and self.block.upper() != "PERIOD":
             return f"{self.block.lower()}_{self.fortran_var.lower()}"
         return self.fortran_var.lower()
 
@@ -126,6 +127,7 @@ class DfnFile:
     component: str
     subcomponent: str
     multi_package: bool
+    is_advanced: bool
     subpackages: list
     params: list  # all params (aggregate + non-aggregate), excluding block_variable
     blocks: list
@@ -145,9 +147,10 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
     """Parse a DFN file into a DfnFile object."""
     component, subcomponent = dfnfspec.stem.upper().split("-")
 
-    # Pre-scan for multi_package and mf6 subpackages.
+    # Pre-scan for multi_package, is_advanced, and mf6 subpackages.
     # _load_v1_flat only captures "# flopy ..." comments, not "# mf6 subpackage".
     multi_package = False
+    is_advanced = False
     subpackages = []
     for line in dfnfspec.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
@@ -155,6 +158,8 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
             continue
         if "flopy multi-package" in stripped:
             multi_package = True
+        elif "package-type advanced-stress-package" in stripped:
+            is_advanced = True
         elif "mf6 subpackage" in stripped:
             sp = stripped.replace("# mf6 subpackage", "").strip().upper()
             subpackages.append(sp.ljust(16))
@@ -165,6 +170,20 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
     # Parse variable entries using modflow_devtools
     with dfnfspec.open(encoding="utf-8") as f:
         flat, _ = Dfn._load_v1_flat(f, common=common)
+
+    # Map each recarray/keystring block to its own member column names, so a
+    # member's shape can be checked against its siblings (see ragged-shape
+    # detection below) without a separate parsing pass.
+    block_recarray_members: dict[str, set] = {}
+    for vd in flat.values(multi=True):
+        t = (vd.get("type") or "").lower()
+        if t.startswith("recarray") or t.startswith("keystring"):
+            # a block may define more than one (e.g. MAW's PERIOD has both a
+            # recarray and a keystring) -- union, don't overwrite
+            block_upper = vd.get("block", "").upper()
+            block_recarray_members.setdefault(block_upper, set()).update(
+                m.upper() for m in t.split()[1:]
+            )
 
     # Track blocks in DFN order
     block_names_ordered = []
@@ -205,9 +224,46 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
 
         # Shape processing
         shape = vd.get("shape", "")
+        mf6dimension = vd.get("mf6dimension", "")
+        if shape and mf6dimension:
+            raise ValueError(
+                f"{component}-{subcomponent} {vn}: 'shape' and "
+                "'mf6dimension' are mutually exclusive"
+            )
+        # mf6dimension is a scalar dependency, not an array shape
+        shape_is_mf6dimension = bool(mf6dimension)
+        if mf6dimension:
+            shape = mf6dimension
         if component.upper() == "EXG" and vn in ("CELLIDM1", "CELLIDM2"):
             shape = "(ncelldim)"
-        shape = shape.replace("(", "").replace(")", "").replace(",", "").upper()
+        # Some shapes are expressions the generic tokenizer below would
+        # mangle (e.g. "sum(nlakeconn)" -> "SUMNLAKECONN"), so detect them
+        # first.
+        shape_inner = shape.strip()
+        if shape_inner.startswith("(") and shape_inner.endswith(")"):
+            shape_inner = shape_inner[1:-1]
+        sum_match = re.fullmatch(r"sum\(\s*(\w+)\s*\)", shape_inner, re.IGNORECASE)
+        nested_match = re.fullmatch(r"(\w+)\(\s*(\w+)\s*\)", shape_inner, re.IGNORECASE)
+        # Ragged iff the inner name is a sibling column (SFR's IC:
+        # ncon(ifno)) -- looked up by that row's value, not row position, so
+        # no shape variable can express it. A bare ref with no nesting
+        # (DISV's ICVERT: ncvert) is the already-handled row-position case.
+        ragged_match = (
+            nested_match
+            and not sum_match
+            and nested_match.group(2).upper()
+            in block_recarray_members.get(blockname_upper, set())
+        )
+        if sum_match:
+            # Keep "SUM(...)" literal in the generated shape -- the loader
+            # pattern-matches it at load time -- so skip the tokenizer below.
+            shape = f"SUM({sum_match.group(1).upper()})"
+        else:
+            if ragged_match:
+                # Per-row variable-length column; loader reads to end of
+                # record instead of a fixed width.
+                shape = "(:)"
+            shape = shape.replace("(", "").replace(")", "").replace(",", "").upper()
         if mf6vn == "AUXVAR":
             if shape == "NCOL*NROW; NCPL":
                 shape = "NAUX NCPL"
@@ -219,7 +275,9 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
         ndim = len(shapelist)
         shape_str = " ".join(shapelist)
 
-        t = _normalize_type(t_raw, shape_str, ndim, aggregate_t)
+        t = _normalize_type(
+            t_raw, "" if shape_is_mf6dimension else shape_str, ndim, aggregate_t
+        )
         if len(t) > 60:
             t = _wrap_f90_content(t, max_width=60)
 
@@ -230,7 +288,10 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
             longname = _wrap_f90_content(raw, max_width=60)
 
         required = vd.get("optional", "").lower() != "true"
-        developmode = vd.get("developmode", "").lower() == "true"
+        # dev_ variables are developer switches, unavailable in release builds
+        developmode = vd.get("developmode", "").lower() == "true" or vn.startswith(
+            "DEV_"
+        )
         in_record = vd.get("in_record", "").lower() == "true"
         preserve_case = vd.get("preserve_case", "").lower() == "true"
         layered = vd.get("layered", "").lower() == "true"
@@ -326,6 +387,7 @@ def parse_dfn(dfnfspec: Path, common: dict | None = None) -> DfnFile:
         component=component,
         subcomponent=subcomponent,
         multi_package=multi_package,
+        is_advanced=is_advanced,
         subpackages=subpackages,
         params=params,
         blocks=blocks,

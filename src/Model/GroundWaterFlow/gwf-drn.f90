@@ -241,7 +241,7 @@ contains
     end if
   end subroutine drn_options
 
-  !> @ brief Log DRN specific package options
+  !> @brief Log DRN specific package options
   !<
   subroutine log_drn_options(this, found)
     ! -- modules
@@ -387,8 +387,6 @@ contains
     integer(I4B) :: n
     integer(I4B) :: ipos
     real(DP) :: fact
-    real(DP) :: drnbot
-    real(DP) :: drncond
     real(DP) :: qdrn
     !
     ! -- packmvrobj fc
@@ -404,13 +402,14 @@ contains
       call matrix_sln%add_value_pos(idxglo(ipos), this%hcof(i))
       !
       ! -- calculate the drainage scaling factor
-      call this%get_drain_factor(i, fact, drnbot)
+      call this%get_drain_factor(i, fact)
       !
       ! -- If mover is active and this drain is discharging,
-      !    store available water (as positive value).
+      !    store available water (as positive value). Use the assembled
+      !    coefficients so terms added to hcof and rhs after drn_cf, such
+      !    as those from another package, are included.
       if (this%imover == 1 .and. fact > DZERO) then
-        drncond = this%cond_mult(i)
-        qdrn = fact * drncond * (this%xnew(n) - drnbot)
+        qdrn = this%rhs(i) - this%hcof(i) * this%xnew(n)
         call this%pakmvrobj%accumulate_qformvr(i, qdrn)
       end if
     end do
@@ -618,7 +617,7 @@ contains
     !
     ! -- store backup copy of conductance values
     do n = 1, this%nbound
-      this%condinput(n) = this%cond_mult(n)
+      this%condinput(n) = this%cond(n)
     end do
   end subroutine drn_store_user_cond
 
@@ -638,6 +637,9 @@ contains
     else
       cond = this%cond(row)
     end if
+    !
+    ! -- apply the viscosity ratio
+    if (this%ivsc == 1) cond = cond * this%viscratio(row)
   end function cond_mult
 
   !> @brief Return requested boundary value
@@ -656,7 +658,11 @@ contains
     case (1)
       bndval = this%elev(row)
     case (2)
-      bndval = this%cond_mult(row)
+      ! input conductance with the AUXMULTCOL multiplier
+      bndval = this%cond(row)
+      if (this%iauxmultcol > 0) then
+        bndval = bndval * this%auxvar(this%iauxmultcol, row)
+      end if
     case default
       errmsg = 'Programming error. DRN bound value requested column '&
                &'outside range of ncolbnd (2).'

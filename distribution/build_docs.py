@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from warnings import warn
 
 import pytest
-from benchmark import run_benchmarks
+from benchmark import BENCHMARKS_FILE_NAME, benchmark
 from modflow_devtools.build import meson_build
 from modflow_devtools.download import (
     download_and_unzip,
@@ -35,6 +35,7 @@ TEX_PATHS = {
     "develop": [
         MF6IO_PATH / "mf6io.tex",
         DOCS_PATH / "ReleaseNotes" / "ReleaseNotes.tex",
+        DOCS_PATH / "SuppTechInfo" / "mf6suptechinfo.tex",
     ],
     "release": [
         MF6IO_PATH / "mf6io.tex",
@@ -77,14 +78,13 @@ def build_benchmark_tex(
     """Build LaTeX files for MF6 performance benchmarks to go into the release notes."""
 
     # run benchmarks again if no benchmarks found on GitHub or overwrite requested
-    benchmarks_path = out_path / "run-time-comparison.md"
+    benchmarks_path = out_path / BENCHMARKS_FILE_NAME
     examples_path = EXAMPLES_REPO_PATH / "examples"
     if force or not benchmarks_path.is_file():
         fetch_examples_zip(examples_path, force=force, repo_owner=repo_owner)
-        run_benchmarks(
+        benchmark(
             build_path=PROJ_ROOT_PATH / "builddir",
-            current_bin_path=PROJ_ROOT_PATH / "bin",
-            previous_bin_path=PROJ_ROOT_PATH / "bin" / "rebuilt",
+            bin_path=PROJ_ROOT_PATH / "bin",
             examples_path=examples_path,
             out_path=out_path,
         )
@@ -103,6 +103,7 @@ def build_benchmark_tex(
 
     # clean up benchmark results
     benchmarks_path.unlink()
+    benchmarks_path.with_suffix(".json").unlink(missing_ok=True)
 
 
 def build_deprecations_tex(force: bool = False):
@@ -133,12 +134,12 @@ def build_deprecations_tex(force: bool = False):
     assert tex_path.is_file()
 
 
-def build_notes_tex(force: bool = False, patch: bool = False):
+def build_notes_tex(force: bool = False, patch: bool = False, developmode: bool = True):
     """Build LaTeX files for the release notes."""
 
     build_deprecations_tex(force=force)
 
-    toml_path = RELEASE_NOTES_PATH / "develop.toml"
+    schema_path = RELEASE_NOTES_PATH / "schema.toml"
     tex_path = RELEASE_NOTES_PATH / "develop.tex"
     if tex_path.is_file() and not force:
         print(f"{tex_path} already exists.")
@@ -147,13 +148,15 @@ def build_notes_tex(force: bool = False, patch: bool = False):
         with set_dir(RELEASE_NOTES_PATH):
             args = [
                 "mk_releasenotes.py",
-                "--toml",
-                toml_path,
+                "--schema",
+                schema_path,
                 "--tex",
                 tex_path,
             ]
             if patch:
                 args.append("--patch")
+            if not developmode:
+                args.append("--releasemode")
             out, err, ret = run_py_script(*args, verbose=True)
             assert not ret, out + err
 
@@ -315,11 +318,14 @@ def build_pdfs(
                         "-interaction=nonstopmode",
                         "-halt-on-error",
                         tex_path.name,
+                        verbose=True,
                     )
                     buff = out + err
                     assert not ret, buff
                     if first:
-                        out, err, ret = run_cmd("bibtex", tex_path.stem + ".aux")
+                        out, err, ret = run_cmd(
+                            "bibtex", tex_path.stem + ".aux", verbose=True
+                        )
                         buff = out + err
                         assert not ret or "I found no" in buff, buff
                         first = False
@@ -430,7 +436,7 @@ def build_documentation(
             workspace_path=Path(temp),
             example_model_path=PROJ_ROOT_PATH / ".mf6minsim",
         )
-        build_notes_tex(force=force, patch=patch)
+        build_notes_tex(force=force, patch=patch, developmode=developmode)
 
         if developmode:
             tex_paths = TEX_PATHS["develop"]
@@ -448,11 +454,11 @@ def build_documentation(
 
     # make sure we have expected PDFs
     assert pdf_path.is_file()
+    assert (out_path / "mf6suptechinfo.pdf").is_file()
     if not developmode:
         assert (out_path / "ReleaseNotes.pdf").is_file()
         assert (out_path / "zonebudget.pdf").is_file()
         assert (out_path / "converter_mf5to6.pdf").is_file()
-        assert (out_path / "mf6suptechinfo.pdf").is_file()
         assert (out_path / "mf6examples.pdf").is_file()
 
 
@@ -507,7 +513,8 @@ only what it can't find. Use the --force (-f) flag to regenerate existing artifa
         default=False,
         action="store_true",
         help="Filter content from release notes for a patch release: "
-        "include only items in the 'fixes' section in release notes. "
+        "include only items in the 'fixes' and 'examples' sections in "
+        "release notes. "
         "Defaults to false.",
     )
     parser.add_argument(

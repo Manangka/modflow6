@@ -9,6 +9,7 @@ module GwfChdInputModule
   public gwf_chd_block_definitions
   public GwfChdParamFoundType
   public gwf_chd_multi_package
+  public gwf_chd_is_advanced
   public gwf_chd_subpackages
 
   type GwfChdParamFoundType
@@ -34,6 +35,7 @@ module GwfChdInputModule
   end type GwfChdParamFoundType
 
   logical :: gwf_chd_multi_package = .true.
+  logical :: gwf_chd_is_advanced = .false.
 
   character(len=16), parameter :: &
     gwf_chd_subpackages(*) = &
@@ -300,7 +302,7 @@ module GwfChdInputModule
     '', & ! shape
     'turn off Newton for unconfined cells', & ! longname
     .false., & ! required
-    .false., & ! developmode
+    .true., & ! developmode
     .false., & ! multi-record
     .false., & ! preserve case
     .false., & ! layered

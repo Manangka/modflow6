@@ -4,8 +4,8 @@ on:
   # from this repo or the nightly build repo for dev builds
   workflow_call:
     inputs:
-      branch:
-        description: 'Branch to release from.'
+      ref:
+        description: 'Branch, tag or commit SHA to build, resolved to a SHA once so all jobs build the same commit. In release mode, the release metadata is committed on top of it.'
         required: true
         type: string
       compiler_toolchain:
@@ -34,15 +34,24 @@ on:
         type: boolean
         default: true
       version:
-        description: 'Version number to use for release.'
-        required: true
+        description: 'Version number. Required in release mode. In develop mode, defaults to version.txt on ref and must match it if given.'
+        required: false
         type: string
+        default: ''
       patch:
-        description: 'Create a patch release. If true, only bug fixes will be included in generated documentation.'
+        description: 'Create a patch release. If true, only bug fixes and new examples will be included in generated documentation.'
         required: false
         type: boolean
         default: false
+      doi:
+        description: 'Release DOI, e.g. https://doi.org/10.5066/P1PGE9XW, for the release history. Required for a new minor release unless ref has its row already. Patch releases reuse the previous DOI. Release mode only.'
+        required: false
+        type: string
+        default: ''
     outputs:
+      sha:
+        description: 'SHA the release was built from. In release mode, a release commit on top of ref, unless ref already has the release metadata. The release commit is not pushed, but uploaded as the release-commit artifact (a git bundle with branch release).'
+        value: ${{ jobs.prepare.outputs.sha }}
       version:
         description: 'Version number used for release'
         value: ${{ jobs.build.outputs.version }}
@@ -52,8 +61,143 @@ on:
 env:
   PIXI_BETA_WARNING_OFF: true
 jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      sha: ${{ steps.prepare.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      date: ${{ steps.date.outputs.date }}
+    steps:
+      - name: Check ref
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          # required inputs can still be passed an empty string, e.g. from an
+          # expression whose operands are all empty
+          if [[ -z "$REF" ]]; then
+            echo "::error::The ref input is empty. Pass the branch, tag or commit SHA to release from."
+            exit 1
+          fi
+
+      - name: Checkout modflow6
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/modflow6
+          path: modflow6
+          ref: ${{ inputs.ref }}
+
+      # pin ref to a SHA so all jobs build the same commit, even if a branch moves
+      - name: Resolve ref to commit SHA
+        id: resolve
+        working-directory: modflow6
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "resolved ${{ inputs.ref }} to $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version
+        id: version
+        working-directory: modflow6
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${{ inputs.releasemode }}" == "true" ]]; then
+            if [[ -z "$VERSION" ]]; then
+              echo "::error::The version input is required in release mode."
+              exit 1
+            fi
+          else
+            # development builds use the committed version metadata as is
+            committed=$(cat version.txt)
+            if [[ -z "$VERSION" ]]; then
+              VERSION="$committed"
+            elif [[ "$committed" != "$VERSION" ]]; then
+              echo "::error::The version input $VERSION doesn't match version.txt ($committed) on ${{ inputs.ref }}. Omit it or pass the committed version."
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # one date for all jobs, in case the run crosses midnight
+      - name: Set date
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pixi
+        if: inputs.releasemode == true
+        uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.82.1
+          manifest-path: "modflow6/pixi.toml"
+
+      # in release mode, commit the release metadata once, so every job builds, and
+      # the release publishes, the same commit. develop mode builds ref as is
+      - name: Apply release metadata
+        id: prepare
+        working-directory: modflow6
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DATE: ${{ steps.date.outputs.date }}
+          DOI: ${{ inputs.doi }}
+          BASE: ${{ steps.resolve.outputs.sha }}
+        run: |
+          if [[ "${{ inputs.releasemode }}" != "true" ]]; then
+            echo "sha=$BASE" >> "$GITHUB_OUTPUT"
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          args=(-v "$VERSION" --date "$DATE")
+          if [[ -n "$DOI" ]]; then
+            args+=(--doi "$DOI")
+          fi
+          # frozen, so pixi.lock isn't modified and committed
+          pixi run --frozen prepare-release "${args[@]}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -u
+
+          # the scripts only modify tracked files, so anything new is unexpected
+          untracked=$(git ls-files --others --exclude-standard)
+          if [[ -n "$untracked" ]]; then
+            echo "::error::prepare-release created untracked files:"
+            echo "$untracked"
+            exit 1
+          fi
+
+          # doc/version.py always changes (it embeds the run time), so ignore it.
+          # nothing else does if ref already has the metadata, e.g. a same-day rerun
+          if git diff --cached --quiet -- . ':(exclude)doc/version.py'; then
+            echo "${{ inputs.ref }} already has the release metadata for $VERSION"
+            echo "sha=$BASE" >> "$GITHUB_OUTPUT"
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # the bundle only holds the release commit, so recipients need BASE
+          git switch -C release
+          git commit -m "ci(release): update version to $VERSION"
+          git bundle create ../release.bundle "$BASE..release"
+          sha=$(git rev-parse HEAD)
+          echo "committed $sha on top of $BASE"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "committed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release commit
+        if: steps.prepare.outputs.committed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-commit
+          path: release.bundle
+
   build:
     name: Build binaries (${{ matrix.os }}, extended=${{ matrix.extended }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -63,11 +207,11 @@ jobs:
             compiler: ${{ inputs.compiler_toolchain }}
             version: ${{ inputs.compiler_version }}
             extended: false
-          - os: macos-14
+          - os: macos-15
             compiler: gcc
-            version: 13
+            version: 15
             extended: false
-            xcode-version: '15.1.0'
+            xcode-version: '16.4'
           - os: windows-2022
             compiler: ${{ inputs.compiler_toolchain }}
             version: ${{ inputs.compiler_version }}
@@ -79,6 +223,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      PIXI_ENV: ${{ matrix.compiler == 'gcc' && 'gcc' || 'default' }}
     outputs:
       version: ${{ steps.set_version.outputs.version }}
       distname: ${{ steps.set_version.outputs.distname }}
@@ -87,7 +233,7 @@ jobs:
         if: runner.os == 'Linux'
         uses: jlumbroso/free-disk-space@main
         with:
-          tool-cache: false
+          preinstalled-runtimes: false
           android: true
           dotnet: true
           haskell: true
@@ -95,12 +241,11 @@ jobs:
           docker-images: true
           swap-storage: true
 
+      # from develop, since release branches may predate the action
       - name: Checkout modflow6
-        uses: actions/checkout@v7
+        uses: MODFLOW-ORG/modflow6/.github/actions/checkout-release@develop
         with:
-          repository: ${{ github.repository_owner }}/modflow6
-          path: modflow6
-          ref: ${{ inputs.branch }}
+          sha: ${{ needs.prepare.outputs.sha }}
 
       - name: Checkout modflow6-testmodels
         if: inputs.run_tests == true && !(runner.os == 'Windows' && matrix.extended)
@@ -116,8 +261,9 @@ jobs:
           repository: MODFLOW-ORG/modflow6-examples
           path: modflow6-examples
 
+      # gfortran comes from the pixi gcc environment
       - name: Setup ${{ matrix.compiler }} ${{ matrix.version }}
-        if: (!(runner.os == 'Windows' && matrix.extended))
+        if: matrix.compiler != 'gcc' && !(runner.os == 'Windows' && matrix.extended)
         id: setup-fortran
         uses: fortran-lang/setup-fortran@v1
         with:
@@ -125,43 +271,32 @@ jobs:
           version: ${{ matrix.version }}
 
       - name: Setup pixi
-        uses: prefix-dev/setup-pixi@v0.10.2
+        uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.80.0
+          pixi-version: v0.82.1
           manifest-path: "modflow6/pixi.toml"
 
       - name: Custom pixi install
         working-directory: modflow6
-        run: pixi run install
+        run: pixi run -e $PIXI_ENV install
 
       - name: Set version number
         id: set_version
         run: |
           # distribution name format is 'mf<major.minor.patch[label]>'
-          distname="mf${{ inputs.version }}"
+          distname="mf${{ needs.prepare.outputs.version }}"
 
           # set step outputs and environment variables
-          echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          echo "VERSION=${{ inputs.version }}" >> "$GITHUB_ENV"
+          echo "version=${{ needs.prepare.outputs.version }}" >> "$GITHUB_OUTPUT"
+          echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
           echo "distname=$distname" >> "$GITHUB_OUTPUT"
           echo "DISTNAME=$distname" >> "$GITHUB_ENV"
-
-      - name: Update version
-        id: update_version
-        working-directory: modflow6
-        run: |
-          ver="${{ steps.set_version.outputs.version }}"
-          cmd="pixi run update-version -v $ver"
-          if [[ "${{ inputs.releasemode }}" == "true" ]]; then
-            cmd="$cmd --releasemode"
-          fi
-          eval "$cmd"
 
       - name: Update flopy
         if: inputs.run_tests == true && !(runner.os == 'Windows' && matrix.extended)
         working-directory: modflow6
         run: |
-          cmd="pixi run update-flopy"
+          cmd="pixi run -e $PIXI_ENV update-flopy"
           if [[ "${{ inputs.releasemode }}" == "true" ]]; then
             cmd="$cmd --releasemode"
           fi
@@ -171,7 +306,7 @@ jobs:
         id: ostag
         working-directory: modflow6
         run: |
-          ostag=$(pixi run python -c "from modflow_devtools.ostags import get_ostag; print(get_ostag())")
+          ostag=$(pixi run -e $PIXI_ENV python -c "from modflow_devtools.ostags import get_ostag; print(get_ostag())")
           if [[ "${{ matrix.extended }}" == "true" ]]; then
             ostag="${ostag}ext"
           fi
@@ -212,37 +347,34 @@ jobs:
         with:
           xcode-version: ${{ matrix.xcode-version }}
 
-      # static link gfortran libs
-      - name: Hide dylibs (macOS)
+      - name: Show toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          version="${{ matrix.version }}"
-          brew_prefix="$(brew --prefix)"
-          libpath="$brew_prefix/opt/gcc@$version/lib/gcc/$version"
-          mv $libpath/libgcc_s.1.1.dylib $libpath/libgcc_s.1.1.dylib.bak
-          mv $libpath/libgfortran.5.dylib $libpath/libgfortran.5.dylib.bak
-          mv $libpath/libquadmath.0.dylib $libpath/libquadmath.0.dylib.bak 
+          xcode-select -p
+          xcrun --show-sdk-version
+          ld -v 2>&1 | head -2
+          pixi run --manifest-path modflow6/pixi.toml -e $PIXI_ENV gfortran --version | head -1
 
-      # use classic xcode linker, static link libgcc
+      # static link gcc/gfortran runtime libs
       - name: Set LDFLAGS (macOS)
         if: runner.os == 'macOS'
         run: |
-          ldflags="$LDFLAGS -Wl,-ld_classic -static-libgcc"
+          ldflags="$LDFLAGS -static-libgfortran -static-libgcc -static-libquadmath"
           echo "LDFLAGS=$ldflags" >> $GITHUB_ENV
 
       - name: Build MF6
         if: (!(runner.os == 'Windows' && matrix.extended))
         working-directory: modflow6
         run: |
-          pixi run setup builddir
-          pixi run build builddir
+          pixi run -e $PIXI_ENV setup builddir ${{ matrix.compiler == 'gcc' && '-Dunit_tests=enabled' || '' }}
+          pixi run -e $PIXI_ENV build builddir
 
       - name: Build mf5to6 converter
         if: (!(runner.os == 'Windows' && matrix.extended))
         working-directory: modflow6
         run: |
-          pixi run setup-mf5to6 builddir
-          pixi run build-mf5to6 builddir
+          pixi run -e $PIXI_ENV setup-mf5to6 builddir
+          pixi run -e $PIXI_ENV build-mf5to6 builddir
 
       - name: Show build log
         if: failure()
@@ -264,36 +396,26 @@ jobs:
           otool -L libmf6.dylib
           otool -L mf5to6
           otool -L zbud6
+          if otool -L mf6 libmf6.dylib mf5to6 zbud6 | grep -E 'libgfortran|libgcc_s|libquadmath'; then
+            echo "error: binaries dynamically link gcc/gfortran runtime libraries"
+            exit 1
+          fi
           lipo -info mf6 
           lipo -info libmf6.dylib
           lipo -info mf5to6
           lipo -info zbud6
 
-      # TODO remove after next executables release. only necessary because
-      # tests using gridgen were failing as the current gridgen depends on
-      # some dylibs. new executables all statically link gcc/gfortran libs
-      - name: Restore dylibs (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          version="${{ matrix.version }}"
-          brew_prefix="$(brew --prefix)"
-          libpath="$brew_prefix/opt/gcc@$version/lib/gcc/$version"
-          mv $libpath/libgcc_s.1.1.dylib.bak $libpath/libgcc_s.1.1.dylib
-          mv $libpath/libgfortran.5.dylib.bak $libpath/libgfortran.5.dylib
-          mv $libpath/libquadmath.0.dylib.bak $libpath/libquadmath.0.dylib
-
       - name: Unit test MF6
-        # temporarily skip on macOS.. why don't these fail in the normal CI?
-        if: (!(runner.os == 'Windows' && matrix.extended) && !(runner.os == 'macOS'))
+        if: (!(runner.os == 'Windows' && matrix.extended))
         working-directory: modflow6
-        run: pixi run test builddir
+        run: pixi run -e $PIXI_ENV test builddir
 
       - name: Get executables
         if: inputs.run_tests == true && !(runner.os == 'Windows' && matrix.extended)
         working-directory: modflow6
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: pixi run get-exes -s
+        run: pixi run -e $PIXI_ENV get-exes -s
 
       - name: Build binaries (Windows)
         if: runner.os == 'Windows' && matrix.extended && !inputs.run_tests
@@ -315,9 +437,6 @@ jobs:
         shell: cmd
         run: |
           :: copy dependencies
-          copy "C:\Windows\System32\ucrtbase.dll" .
-          copy "C:\Windows\System32\msvcrt.dll" .
-          copy "C:\Windows\System32\msvcp_win.dll" .
           copy "C:\Windows\SYSTEM32\MSVCP140.dll" .
           copy "C:\Windows\SYSTEM32\VCRUNTIME140.dll" .
           copy "C:\Windows\SYSTEM32\VCRUNTIME140_1.dll" .
@@ -352,21 +471,21 @@ jobs:
         working-directory: modflow6
         env:
           REPOS_PATH: ${{ github.workspace }}
-        run: pixi run autotest -m "${{ steps.set_markers.outputs.markers }} and not external" -k "${{ steps.set_filters.outputs.filters }}"
+        run: pixi run -e $PIXI_ENV autotest -m "${{ steps.set_markers.outputs.markers }} and not external" -k "${{ steps.set_filters.outputs.filters }}"
 
       - name: Test MF6 models
         if: inputs.run_tests == true && !(runner.os == 'Windows' && matrix.extended)
         working-directory: modflow6
         env:
           REPOS_PATH: ${{ github.workspace }}
-        run: pixi run autotest -m "${{ steps.set_markers.outputs.markers }} and external" -k "${{ steps.set_filters.outputs.filters }}" --models-path ../../modflow6-testmodels/mf6
+        run: pixi run -e $PIXI_ENV autotest -m "${{ steps.set_markers.outputs.markers }} and external" -k "${{ steps.set_filters.outputs.filters }}" --models-path ../../modflow6-testmodels/mf6
 
       - name: Test converter models
         if: inputs.run_tests == true && !(runner.os == 'Windows' && matrix.extended)
         working-directory: modflow6
         env:
           REPOS_PATH: ${{ github.workspace }}
-        run: pixi run autotest -m "${{ steps.set_markers.outputs.markers }} and external" -k "${{ steps.set_filters.outputs.filters }}" --models-path ../../modflow6-testmodels/mf5to6 --namefile-pattern "*.nam"
+        run: pixi run -e $PIXI_ENV autotest -m "${{ steps.set_markers.outputs.markers }} and external" -k "${{ steps.set_filters.outputs.filters }}" --models-path ../../modflow6-testmodels/mf5to6 --namefile-pattern "*.nam"
 
       - name: Upload failed test output
         if: failure()
@@ -415,11 +534,13 @@ jobs:
         working-directory: modflow6
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: pixi run test-dist-scripts
+        run: pixi run -e $PIXI_ENV test-dist-scripts
 
   docs:
     name: Build docs
-    needs: build
+    needs:
+      - prepare
+      - build
     runs-on: ubuntu-22.04
     defaults:
       run:
@@ -428,7 +549,7 @@ jobs:
       - name: Free disk space (Ubuntu)
         uses: jlumbroso/free-disk-space@main
         with:
-          tool-cache: true
+          preinstalled-runtimes: true
           android: true
           dotnet: true
           haskell: true
@@ -436,12 +557,11 @@ jobs:
           docker-images: true
           swap-storage: true
 
+      # from develop, since release branches may predate the action
       - name: Checkout modflow6
-        uses: actions/checkout@v7
+        uses: MODFLOW-ORG/modflow6/.github/actions/checkout-release@develop
         with:
-          repository: ${{ github.repository_owner }}/modflow6
-          path: modflow6
-          ref: ${{ inputs.branch }}
+          sha: ${{ needs.prepare.outputs.sha }}
 
       - name: Checkout modflow6-examples
         uses: actions/checkout@v7
@@ -469,31 +589,27 @@ jobs:
         run: sudo ./install.sh --all-users
 
       - name: Setup pixi
-        uses: prefix-dev/setup-pixi@v0.10.2
+        uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.80.0
+          pixi-version: v0.82.1
           manifest-path: "modflow6/pixi.toml"
 
       - name: Custom pixi install
         working-directory: modflow6
         run: pixi run install
 
+      # develop mode builds ref as is, but dates the docs and metadata by the build
+      - name: Update version
+        if: inputs.releasemode == false
+        working-directory: modflow6
+        run: pixi run update-version -v "${{ needs.prepare.outputs.version }}" --date "${{ needs.prepare.outputs.date }}"
+
       - name: Setup ${{ inputs.compiler_toolchain }} ${{ inputs.compiler_version }}
+        if: inputs.compiler_toolchain != 'gcc'
         uses: fortran-lang/setup-fortran@v1
         with:
           compiler: ${{ inputs.compiler_toolchain }}
           version: ${{ inputs.compiler_version }}
-
-      - name: Update version
-        id: update_version
-        working-directory: modflow6/distribution
-        run: |
-          ver="${{ needs.build.outputs.version }}"
-          cmd="pixi run update-version -v $ver"
-          if [[ "${{ inputs.releasemode }}" == "true" ]]; then
-            cmd="$cmd --releasemode"
-          fi
-          eval "$cmd"
 
       - name: Update flopy
         working-directory: modflow6
@@ -588,6 +704,7 @@ jobs:
   dist:
     name: Build distribution (${{ matrix.os }})
     needs:
+      - prepare
       - build
       - docs
     runs-on: ${{ matrix.os }}
@@ -598,9 +715,9 @@ jobs:
           - os: ubuntu-22.04
             compiler: ${{ inputs.compiler_toolchain }}
             version: ${{ inputs.compiler_version }}
-          - os: macos-14
+          - os: macos-15
             compiler: gcc
-            version: 13
+            version: 15
           - os: windows-2022
             compiler: ${{ inputs.compiler_toolchain }}
             version: ${{ inputs.compiler_version }}
@@ -612,13 +729,14 @@ jobs:
     defaults:
       run:
         shell: bash -l {0}
+    env:
+      PIXI_ENV: ${{ matrix.compiler == 'gcc' && 'gcc' || 'default' }}
     steps:
+      # from develop, since release branches may predate the action
       - name: Checkout modflow6
-        uses: actions/checkout@v7
+        uses: MODFLOW-ORG/modflow6/.github/actions/checkout-release@develop
         with:
-          repository: ${{ github.repository_owner }}/modflow6
-          path: modflow6
-          ref: ${{ inputs.branch }}
+          sha: ${{ needs.prepare.outputs.sha }}
 
       - name: Checkout modflow6-examples
         uses: actions/checkout@v7
@@ -626,38 +744,35 @@ jobs:
           repository: MODFLOW-ORG/modflow6-examples
           path: modflow6-examples
 
+      # gfortran comes from the pixi gcc environment
       - name: Setup ${{ matrix.compiler }} ${{ matrix.version }}
+        if: matrix.compiler != 'gcc'
         uses: fortran-lang/setup-fortran@v1
         with:
           compiler: ${{ matrix.compiler }}
           version: ${{ matrix.version }}
 
       - name: Setup pixi
-        uses: prefix-dev/setup-pixi@v0.10.2
+        uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.80.0
+          pixi-version: v0.82.1
           manifest-path: "modflow6/pixi.toml"
 
       - name: Custom pixi install
         working-directory: modflow6
-        run: pixi run install
-      
+        run: pixi run -e $PIXI_ENV install
+
+      # develop mode builds ref as is, but dates the docs and metadata by the build
       - name: Update version
-        id: update_version
-        working-directory: modflow6/distribution
-        run: |
-          ver="${{ needs.build.outputs.version }}"
-          cmd="pixi run update-version -v $ver"
-          if [[ "${{ inputs.releasemode }}" == "true" ]]; then
-            cmd="$cmd --releasemode"
-          fi
-          eval "$cmd"
- 
+        if: inputs.releasemode == false
+        working-directory: modflow6
+        run: pixi run -e $PIXI_ENV update-version -v "${{ needs.prepare.outputs.version }}" --date "${{ needs.prepare.outputs.date }}"
+      
       - name: Get OS tag
         working-directory: modflow6
         id: ostag
         run: |
-          ostag=$(pixi run python -c "from modflow_devtools.ostags import get_ostag; print(get_ostag())")
+          ostag=$(pixi run -e $PIXI_ENV python -c "from modflow_devtools.ostags import get_ostag; print(get_ostag())")
           if [[ "${{ matrix.extended }}" == "true" ]]; then
             ostag="${ostag}ext"
           fi
@@ -690,7 +805,7 @@ jobs:
         run: |
           # build distribution
           distname="${{ needs.build.outputs.distname }}_${{ steps.ostag.outputs.ostag }}"
-          cmd="pixi run --manifest-path modflow6/pixi.toml build-dist -o ../../$distname"
+          cmd="pixi run --manifest-path modflow6/pixi.toml -e $PIXI_ENV build-dist -o ../../$distname"
           if [[ "${{ inputs.releasemode }}" == "true" ]]; then
             cmd="$cmd --releasemode"
           fi
@@ -815,7 +930,7 @@ jobs:
             unzip $distfile -d $checkdir
           fi
 
-          cmd="pixi run --manifest-path modflow6/pixi.toml check-dist --path $checkdir/$distname"
+          cmd="pixi run --manifest-path modflow6/pixi.toml -e $PIXI_ENV check-dist --path $(pwd)/$checkdir/$distname"
           if [[ "${{ inputs.releasemode }}" == "true" ]]; then
             cmd="$cmd --releasemode"
           fi

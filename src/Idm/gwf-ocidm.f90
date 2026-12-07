@@ -9,6 +9,7 @@ module GwfOcInputModule
   public gwf_oc_block_definitions
   public GwfOcParamFoundType
   public gwf_oc_multi_package
+  public gwf_oc_is_advanced
   public gwf_oc_subpackages
 
   type GwfOcParamFoundType
@@ -42,6 +43,7 @@ module GwfOcInputModule
   end type GwfOcParamFoundType
 
   logical :: gwf_oc_multi_package = .false.
+  logical :: gwf_oc_is_advanced = .false.
 
   character(len=16), parameter :: &
     gwf_oc_subpackages(*) = &
@@ -364,7 +366,7 @@ module GwfOcInputModule
     'STRING', & ! type
     '', & ! shape
     'write format', & ! longname
-    .true., & ! required
+    .false., & ! required
     .false., & ! developmode
     .true., & ! multi-record
     .false., & ! preserve case

@@ -194,10 +194,12 @@ contains
     end if
   end subroutine write_all
 
-  !> @ brief Deallocate message storage.
+  !> @brief Deallocate message storage.
   subroutine deallocate (this)
     class(MessagesType) :: this
     if (allocated(this%messages)) deallocate (this%messages)
+    this%num_messages = 0
+    this%max_exceeded = 0
   end subroutine deallocate
 
   !> @brief Write a message to an output unit.

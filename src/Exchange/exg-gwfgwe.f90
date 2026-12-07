@@ -353,12 +353,24 @@ contains
           objPtr => conn
           gwfConn => CastAsGwfGwfConnection(objPtr)
           !
-          ! for now, connecting the same nodes nrs will be
+          ! A model can have multiple exchanges, even connecting the same two
+          ! models. Require that the GWF models match those referenced by the
+          ! GWE exchange before comparing node lists, otherwise a GWE exchange
+          ! could be linked to the wrong GWF-GWF exchange.
+          if (gwfConn%gwfExchange%v_model1%name /= &
+              gweConn%gweExchange%gwfmodelname1) cycle
+          if (gwfConn%gwfExchange%v_model2%name /= &
+              gweConn%gweExchange%gwfmodelname2) cycle
+          !
+          ! then, connecting the same nodes nrs will be
           ! sufficient evidence of equality
-          areEqual = all(gwfConn%prim_exchange%nodem1 == &
-                         gweConn%prim_exchange%nodem1)
-          areEqual = areEqual .and. all(gwfConn%prim_exchange%nodem2 == &
-                                        gweConn%prim_exchange%nodem2)
+          areEqual = (gwfConn%gwfExchange%nexg == gweConn%gweExchange%nexg)
+          if (areEqual) then
+            areEqual = all(gwfConn%prim_exchange%nodem1 == &
+                           gweConn%prim_exchange%nodem1)
+            areEqual = areEqual .and. all(gwfConn%prim_exchange%nodem2 == &
+                                          gweConn%prim_exchange%nodem2)
+          end if
           if (areEqual) then
             ! same DIS, same exchange: link and go to next GWE conn.
             write (iout, '(/6a)') 'Linking exchange ', &
@@ -385,6 +397,12 @@ contains
           !
           if (associated(gwfEx%model1, gwfModel) .or. &
               associated(gwfEx%model2, gwfModel)) then
+            !
+            ! require that the GWF models match those referenced by the GWE
+            ! exchange, otherwise a GWE exchange could be linked to the wrong
+            ! GWF-GWF exchange
+            if (gwfEx%v_model1%name /= gweConn%gweExchange%gwfmodelname1) cycle
+            if (gwfEx%v_model2%name /= gweConn%gweExchange%gwfmodelname2) cycle
 
             ! check exchanges have same node counts
             areEqual = size(gwfEx%nodem1) == size(gweConn%prim_exchange%nodem1)
@@ -417,7 +435,6 @@ contains
                 end if
               end if
               !
-              if (associated(gwfEx%model2, gwfModel)) gweConn%exgflowSign = -1
               gweConn%gweInterfaceModel%fmi%flows_from_file = .false.
               !
               exit gwfloopexg
@@ -449,7 +466,6 @@ contains
     class(GweGweConnectionType), pointer :: gweConn !< GWE connection
     class(GwfGwfConnectionType), pointer :: gwfConn !< GWF connection
     !
-    !gweConn%exgflowja => gwfConn%exgflowja
     if (gweConn%owns_exchange) then
       gweConn%gweExchange%gwfsimvals => gwfConn%gwfExchange%simvals
       call mem_checkin(gweConn%gweExchange%gwfsimvals, &
@@ -464,10 +480,6 @@ contains
         call gweConn%gweExchange%mvt%set_pointer_mvrbudobj( &
           gwfConn%gwfExchange%mvr%budobj)
       end if
-    end if
-    !
-    if (associated(gwfConn%gwfExchange%model2, gwfConn%owner)) then
-      gweConn%exgflowSign = -1
     end if
     !
     ! fmi flows are not read from file

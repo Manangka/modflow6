@@ -40,9 +40,8 @@ ruff = "*"
 scipy = "*"
 shapely = "*"
 syrupy = "<5"
-test-drive = "*"
 xarray = "*"
-xugrid = "*"
+xugrid = ">=0.14"
 xmipy = ">=1.4.0"
 
 [pypi-dependencies]
@@ -50,7 +49,9 @@ modflow-devtools = { version = "==1.8.0", extras = ["test", "dfn", "models"] }
 
 # os-specific dependencies
 [target.win-64.dependencies]
-test-drive = "!=0.6.0"
+# meson >=1.11 skips mpiifort on windows and finds Intel MPI
+# via I_MPI_ROOT without the include path for the mpi module
+meson = ">=1.7.0,<1.11"
 
 [tasks]
 # install
@@ -107,12 +108,16 @@ prepare-pull-request = { depends-on = [
 benchmark = { cmd = "python benchmark.py", cwd = "distribution" }
 build-docs = { cmd = "python build_docs.py", cwd = "distribution" }
 build-dist = { cmd = "python build_dist.py", cwd = "distribution" }
-check-dist = { cmd = "pytest -v -s check_dist.py", cwd = "distribution" }
-test-dist-scripts = { cmd = "pytest -v --durations 0", cwd = "distribution" }
+check-dist = { cmd = "pytest -v -n auto --dist loadgroup check_dist.py", cwd = "distribution" }
+test-dist-scripts = { cmd = "pytest -v --durations 0", cwd = "distribution", depends-on = ["test-release-history"] }
 update-version = { cmd = "python update_version.py", cwd = "distribution" }
+prepare-release = { cmd = "python prepare_release.py", cwd = "distribution" }
 collect-deprecations = { cmd = "python deprecations.py", cwd = "doc/mf6io/mf6ivar" }
 check-citations = "cffconvert --validate -i CITATION.cff"
 make-release-notes = { cmd = "python mk_releasenotes.py", cwd = "doc/ReleaseNotes" }
+reset-release-notes = { cmd = "python reset_releasenotes.py", cwd = "doc/ReleaseNotes" }
+add-release-history = { cmd = "python release_history.py", cwd = "doc/ReleaseNotes" }
+test-release-history = { cmd = "pytest -v test_release_history.py", cwd = "doc/ReleaseNotes" }
 
 # os-specific default tasks
 [target.linux-64.tasks]
@@ -130,12 +135,17 @@ builddir = "echo _builddir_osx-arm64"
 [target.win-64.tasks]
 builddir = "echo _builddir_win-64"
 
-# environments for documentation and extended build testing
+# environments for gfortran builds, documentation and extended build testing
 [environments]
+gcc = { features = ["gcc"], solve-group = "default" }
 rtd = { features = ["rtd"], solve-group = "default" }
-gcc-extended-build = { features = ["gcc-extended-build"] }
+doxygen = { features = ["doxygen"], no-default-feature = true }
+gcc-extended-build = { features = ["gcc", "gcc-extended-build"] }
 
 # Features
+[feature.gcc.dependencies]
+gfortran = "15.*"
+
 [feature.rtd.dependencies]
 numpy = ">=2.2.6,<3"
 bmipy = "*"
@@ -159,6 +169,15 @@ rtds_action = "*"
 [feature.rtd.tasks]
 sphinx = { cmd = "make html", cwd = ".build_rtd_docs" }
 
+[feature.doxygen.dependencies]
+doxygen = "1.18.*"
+graphviz = "*"
+
+[feature.doxygen.tasks]
+# pixi skips graphviz's post-link script, which registers dot's plugins
+register-dot-plugins = "dot -c"
+doxygen = { cmd = "doxygen", cwd = ".build_rtd_docs", depends-on = ["register-dot-plugins"] }
+
 [feature.gcc-extended-build]
 platforms = ["linux-64", "osx-arm64"]
 
@@ -166,35 +185,15 @@ platforms = ["linux-64", "osx-arm64"]
 git = "*"
 meson = "*"
 ninja = "*"
-gcc = "*"
-gfortran = "*"
 pkg-config = "*"
 libnetcdf = "*"
 netcdf-fortran = "*"
 openmpi = "*"
 petsc = "<3.23.0"
-flopy = "*"  # so the get-exes task can run in this environment
-
-[feature.gcc-extended-build.target.linux-64.dependencies]
-gcc = "13.*"
-gfortran = "13.*"
 
 [feature.gcc-extended-build.tasks]
 gcc-extended-build-update-pc-files = { cmd = "echo updating netcdf pc files && python gcc-extended-build-update-pc-files.py", cwd = "distribution" }
-gcc-extended-build-test-drive-clone = { cmd = "rm -rf .test-drive/ && git clone https://github.com/fortran-lang/test-drive.git .test-drive" }
-gcc-extended-build-test-drive-setup = { cmd = "meson setup _build --libdir=lib --warnlevel=0 --default-library=shared --prefix=$CONDA_PREFIX", cwd = ".test-drive" }
-gcc-extended-build-test-drive-compile = { cmd = "meson compile -C _build", cwd = ".test-drive" }
-gcc-extended-build-test-drive-test = { cmd = "meson test -C _build --no-rebuild --print-errorlogs", cwd = ".test-drive" }
-gcc-extended-build-test-drive-install = { cmd = "meson install -C _build --no-rebuild", cwd = ".test-drive" }
-gcc-extended-build-test-drive-rebuild = { depends-on = [
-    "gcc-extended-build-test-drive-clone",
-    "gcc-extended-build-test-drive-setup",
-    "gcc-extended-build-test-drive-compile",
-    "gcc-extended-build-test-drive-test",
-    "gcc-extended-build-test-drive-install",
-] }
 gcc-extended-build-update = { depends-on = [
     "gcc-extended-build-update-pc-files",
-    "gcc-extended-build-test-drive-rebuild",
 ] }
 

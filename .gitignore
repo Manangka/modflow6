@@ -22,6 +22,7 @@ Release/
 *.ucn
 *.bsv
 *.out
+*.stdout
 *.grb
 *.bin
 *.sg
@@ -127,6 +128,7 @@ latex/
 html/
 xml/
 distribution/run-time-comparison.md
+distribution/run-time-comparison.json
 doc/ReleaseNotes/run-time-comparison.tex
 doc/ReleaseNotes/deprecations.tex
 doc/mf6io/mf6ivar/md
@@ -169,3 +171,8 @@ doc/ReleaseNotes/develop.tex
 agent
 # test-drive repo for pixi gcc-extended-build environment
 .test-drive/
+
+# meson subprojects downloaded from wrap files
+subprojects/*/
+subprojects/packagecache/
+subprojects/.wraplock

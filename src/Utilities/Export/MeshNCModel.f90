@@ -11,7 +11,7 @@ module MeshModelModule
                              LENMEMPATH, DNODATA, DHNOFLO
   use SimVariablesModule, only: errmsg, warnmsg
   use SimModule, only: store_error, store_warning, store_error_filename
-  use MemoryManagerModule, only: mem_setptr
+  use MemoryManagerModule, only: mem_setptr, get_isize
   use InputDefinitionModule, only: InputParamDefinitionType
   use CharacterStringModule, only: CharacterStringType
   use NCModelExportModule, only: export_longname, export_varname, &
@@ -27,6 +27,7 @@ module MeshModelModule
   public :: ncvar_deflate
   public :: ncvar_gridmap
   public :: ncvar_mf6attr
+  public :: ncvar_layer
 
   !> @brief type for storing model export dimension ids
   !<
@@ -35,6 +36,7 @@ module MeshModelModule
     integer(I4B) :: nmesh_face !< number of faces in mesh
     integer(I4B) :: max_nmesh_face_nodes !< max number of nodes in a single face
     integer(I4B) :: time !< number of steps
+    integer(I4B) :: bnd !< number in boundary
     integer(I4B) :: layer !< number of layers
   contains
   end type MeshNCDimIdType
@@ -51,9 +53,11 @@ module MeshModelModule
     integer(I4B) :: mesh_face_ybnds !< mesh faces 2D y bounds array
     integer(I4B) :: mesh_face_nodes !< mesh faces 2D nodes array
     integer(I4B) :: time !< time coordinate variable
+    integer(I4B) :: time_bnds !< time boundaries 2D array
     integer(I4B) :: layer !< layer coordinate variable
     integer(I4B), dimension(:), allocatable :: export !< in scope layer export
     integer(I4B), dimension(:), allocatable :: dependent !< layered dependent variables array
+    integer(I4B), dimension(:), allocatable :: elevation !< z_lN per-layer cell center elevation variables array
   contains
   end type MeshNCVarIdType
 
@@ -113,10 +117,24 @@ contains
     integer(I4B), intent(in) :: lenuni
     integer(I4B), intent(in) :: iout
     logical(LGP) :: found
+    integer(I4B) :: latsz, lonsz
 
     ! initialize base class
     call this%NCModelExportType%init(modelname, modeltype, modelfname, nc_fname, &
                                      disenum, nctype, iout)
+
+    if (this%ncf_mempath /= '') then
+      latsz = 0
+      lonsz = 0
+      call get_isize('LATITUDE', this%ncf_mempath, latsz)
+      call get_isize('LONGITUDE', this%ncf_mempath, lonsz)
+      if (latsz > 0 .or. lonsz > 0) then
+        write (warnmsg, '(a)') 'LATITUDE and LONGITUDE griddata are not &
+          &supported for a NETCDF_MESH2D export and will be ignored. &
+          &Applies to file "'//trim(nc_fname)//'".'
+        call store_warning(warnmsg)
+      end if
+    end if
 
     ! allocate and initialize
     allocate (this%chunk_face)
@@ -140,6 +158,8 @@ contains
 
     if (lenuni == 1) then
       this%lenunits = 'ft'
+    else if (lenuni == 3) then
+      this%lenunits = 'cm'
     else
       this%lenunits = 'm'
     end if
@@ -257,6 +277,9 @@ contains
       call nf_verify(nf90_put_att(this%ncid, varid, &
                                   '_FillValue', (/DNODATA/)), &
                      this%nc_fname)
+      ! input in effect over the stress period (CF-1.13 7.3)
+      call nf_verify(nf90_put_att(this%ncid, varid, 'cell_methods', &
+                                  'time: mean'), this%nc_fname)
     case ('INTEGER1D')
       call nf_verify(nf90_def_var(this%ncid, varname, NF90_INT, &
                                   (/this%dim_ids%nmesh_face, &
@@ -284,13 +307,11 @@ contains
 
     ! assign variable attributes
     call nf_verify(nf90_put_att(this%ncid, varid, &
-                                'units', this%lenunits), this%nc_fname)
-    call nf_verify(nf90_put_att(this%ncid, varid, &
                                 'long_name', longname), this%nc_fname)
 
     ! add grid mapping and mf6 attr (mesh, location, coordinates, grid_mapping)
     call ncvar_gridmap(this%ncid, varid, &
-                       this%gridmap_name, this%nc_fname)
+                       this%gridmap_name, layer, this%nc_fname)
     call ncvar_mf6attr(this%ncid, varid, layer, iaux, nc_tag, this%nc_fname)
 
     ! store variable id
@@ -324,7 +345,7 @@ contains
                                 this%annotation%grid), this%nc_fname)
     ! mesh type (MODFLOW 6)
     if (this%annotation%mesh /= '') then
-      call nf_verify(nf90_put_att(this%ncid, NF90_GLOBAL, 'mesh', &
+      call nf_verify(nf90_put_att(this%ncid, NF90_GLOBAL, 'modflow_mesh', &
                                   this%annotation%mesh), this%nc_fname)
 
     end if
@@ -374,7 +395,8 @@ contains
     use MemoryManagerExtModule, only: mem_set_value
     use MemoryHelperModule, only: create_mem_path
     use IdmDfnSelectorModule, only: param_definitions
-    use SourceCommonModule, only: idm_subcomponent_type
+    use SourceCommonModule, only: idm_subcomponent_type, &
+                                  idm_subcomponent_name
     use IdmDfnSelectorModule, only: idm_multi_package
     class(MeshModelType), intent(inout) :: this
     character(LENCOMPONENTNAME) :: ptype, pname, pkgtype
@@ -416,6 +438,8 @@ contains
                            release=.false.)
         if (export_arrays > 0) then
           pkgtype = idm_subcomponent_type(this%modeltype, ptype)
+          ! base packages are named by type, as in the input context
+          pname = idm_subcomponent_name(this%modeltype, pkgtype, pname)
           param_dfns => param_definitions(this%modeltype, pkgtype)
           call this%export_input_arrays(ptype, pname, mempath, param_dfns)
         end if
@@ -465,18 +489,34 @@ contains
       call ncvar_deflate(this%ncid, this%var_ids%dependent(k), this%deflate, &
                          this%shuffle, this%nc_fname)
 
-      ! assign variable attributes
-      call nf_verify(nf90_put_att(this%ncid, this%var_ids%dependent(k), &
-                                  'units', this%lenunits), this%nc_fname)
+      ! assign variable attributes; head is a length, other dependent
+      ! variables have no units known from the input
+      if (this%modeltype == 'GWF') then
+        call nf_verify(nf90_put_att(this%ncid, this%var_ids%dependent(k), &
+                                    'units', this%lenunits), this%nc_fname)
+      end if
       call nf_verify(nf90_put_att(this%ncid, this%var_ids%dependent(k), &
                                   'long_name', longname), this%nc_fname)
       call nf_verify(nf90_put_att(this%ncid, this%var_ids%dependent(k), &
                                   '_FillValue', (/DHNOFLO/)), &
                      this%nc_fname)
+      ! cell_methods (CF-1.13 7.3): dependent variable values are the
+      ! instantaneous simulated state at each output time, not a time
+      ! mean/accumulation over the interval -- an intensive quantity whose
+      ! default method is already "point" per CF's own Appendix E, stated
+      ! explicitly here per CF's recommendation to do so for every
+      ! spatio-temporal dimension.
+      call nf_verify(nf90_put_att(this%ncid, this%var_ids%dependent(k), &
+                                  'cell_methods', 'time: point'), &
+                     this%nc_fname)
 
       ! add grid mapping (mesh, location, coordinates, grid_mapping)
       call ncvar_gridmap(this%ncid, this%var_ids%dependent(k), &
-                         this%gridmap_name, this%nc_fname)
+                         this%gridmap_name, k, this%nc_fname)
+
+      ! add layer attribute
+      call ncvar_layer(this%ncid, this%var_ids%dependent(k), k, &
+                       this%nc_fname)
     end do
   end subroutine define_dependent
 
@@ -499,7 +539,7 @@ contains
         call nf_verify(nf90_put_att(this%ncid, var_id, 'wkt', this%wkt), &
                        this%nc_fname)
       end if
-      ! crs_wkt (WKT2, ISO 19162:2019) -- required by CF-1.11
+      ! crs_wkt (WKT2, ISO 19162:2019) -- required by CF-1.13
       if (this%crs_wkt /= '') then
         effective_crs_wkt = this%crs_wkt
       else
@@ -699,17 +739,30 @@ contains
   end subroutine ncvar_deflate
 
   !> @brief put variable gridmap attributes
+  !!
+  !! layer must be the 1-based layer number when varid is a per-layer
+  !! variable (e.g. npf_k_l3), or 0 when it is not layered (e.g. a flat
+  !! NCPL-shaped array). z_l{layer} is only referenced from coordinates
+  !! when layer > 0, since it is the only case where z_l{layer} shares
+  !! nmesh_face with varid (CF-1.13 5.2 subset rule).
   !<
-  subroutine ncvar_gridmap(ncid, varid, gridmap_name, nc_fname)
+  subroutine ncvar_gridmap(ncid, varid, gridmap_name, layer, nc_fname)
     integer(I4B), intent(in) :: ncid
     integer(I4B), intent(in) :: varid
     character(len=*), intent(in) :: gridmap_name
+    integer(I4B), intent(in) :: layer
     character(len=*), intent(in) :: nc_fname
+    character(len=LINELENGTH) :: coords
     ! UGRID topology attrs are CRS-independent -- always written on face vars
     call nf_verify(nf90_put_att(ncid, varid, 'mesh', 'mesh'), nc_fname)
     call nf_verify(nf90_put_att(ncid, varid, 'location', 'face'), nc_fname)
-    call nf_verify(nf90_put_att(ncid, varid, 'coordinates', &
-                                'mesh_face_x mesh_face_y'), nc_fname)
+    if (layer > 0) then
+      write (coords, '(a,i0)') 'mesh_face_x mesh_face_y z_l', layer
+    else
+      coords = 'mesh_face_x mesh_face_y'
+    end if
+    call nf_verify(nf90_put_att(ncid, varid, 'coordinates', trim(coords)), &
+                   nc_fname)
     ! grid_mapping only written when a CRS is configured
     if (gridmap_name /= '') then
       call nf_verify(nf90_put_att(ncid, varid, 'grid_mapping', &
@@ -729,15 +782,29 @@ contains
     if (nc_tag /= '') then
       call nf_verify(nf90_put_att(ncid, varid, 'modflow_input', &
                                   nc_tag), nc_fname)
-      if (layer > 0) then
-        call nf_verify(nf90_put_att(ncid, varid, 'layer', &
-                                    layer), nc_fname)
-      end if
+      call ncvar_layer(ncid, varid, layer, nc_fname)
       if (iaux > 0) then
         call nf_verify(nf90_put_att(ncid, varid, 'modflow_iaux', &
                                     iaux), nc_fname)
       end if
     end if
   end subroutine ncvar_mf6attr
+
+  !> @brief put the layer attribute (only when layer > 0)
+  !!
+  !! layer identifies which layer a per-layer-split mesh variable belongs
+  !! to (e.g. head_l3, npf_k_l3) -- distinct from the layer dimension
+  !! coordinate. Not a CF/UGRID attribute; MF6-internal. Applies to every
+  !! per-layer-split variable.
+  !<
+  subroutine ncvar_layer(ncid, varid, layer, nc_fname)
+    integer(I4B), intent(in) :: ncid
+    integer(I4B), intent(in) :: varid
+    integer(I4B), intent(in) :: layer
+    character(len=*), intent(in) :: nc_fname
+    if (layer > 0) then
+      call nf_verify(nf90_put_att(ncid, varid, 'layer', layer), nc_fname)
+    end if
+  end subroutine ncvar_layer
 
 end module MeshModelModule

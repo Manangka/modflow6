@@ -535,6 +535,10 @@ contains
     if (this%innpf > 0) then
       if (inwt /= 0) then
         call this%npf%npf_fn(kiter, matrix_sln, this%idxglo, this%rhs, this%x)
+        if (this%inbuy > 0) then
+          call this%buy%buy_fn(kiter, matrix_sln, this%idxglo, this%rhs, &
+                               this%x)
+        end if
       end if
     end if
     !
@@ -647,6 +651,9 @@ contains
     ! -- local
     integer(I4B) :: n
     integer(I4B) :: iptct
+    integer(I4B) :: irow_start
+    integer(I4B) :: irow_end
+    integer(I4B) :: ioffset
     real(DP) :: v
     real(DP) :: resid
     real(DP) :: ptcdelem1
@@ -667,15 +674,19 @@ contains
     ! -- calculate pseudo-transient continuation factor for model
     if (iptct > 0) then
       !
+      ! -- offset of this model in the local residual vector
+      call vec_residual%get_ownership_range(irow_start, irow_end)
+      ioffset = this%moffset - (irow_start - 1)
+      !
       ! -- calculate the pseudo-time step using the residual
       do n = 1, this%dis%nodes
         if (this%npf%ibound(n) < 1) cycle
         !
-        ! -- get the maximum volume of the cell (head at top of cell)
-        v = this%dis%get_cell_volume(n, this%dis%top(n))
+        ! -- get the volume of the cell
+        v = this%dis%get_cell_volume(n)
         !
         ! -- set the residual
-        resid = vec_residual%get_value_local(n)
+        resid = vec_residual%get_value_local(n + ioffset)
         !
         ! -- calculate the reciprocal of the pseudo-time step
         !    resid [L3/T] / volume [L3] = [1/T]
@@ -1001,7 +1012,7 @@ contains
     end do
     !
     ! -- save head and print head
-    call this%oc%oc_ot(ipflag)
+    call this%oc%oc_ot(ipflag, this%icnvg)
   end subroutine gwf_ot_dv
 
   !> @brief Groundwater Flow Model output budget summary
@@ -1300,13 +1311,17 @@ contains
       call evt_create(packobj, ipakid, ipaknum, inunit, iout, this%name, &
                       pakname, mempath)
     case ('MAW6')
-      call maw_create(packobj, ipakid, ipaknum, inunit, iout, this%name, pakname)
+      call maw_create(packobj, ipakid, ipaknum, inunit, iout, this%name, &
+                      pakname, mempath)
     case ('SFR6')
-      call sfr_create(packobj, ipakid, ipaknum, inunit, iout, this%name, pakname)
+      call sfr_create(packobj, ipakid, ipaknum, inunit, iout, this%name, &
+                      pakname, mempath)
     case ('LAK6')
-      call lak_create(packobj, ipakid, ipaknum, inunit, iout, this%name, pakname)
+      call lak_create(packobj, ipakid, ipaknum, inunit, iout, this%name, &
+                      pakname, mempath)
     case ('UZF6')
-      call uzf_create(packobj, ipakid, ipaknum, inunit, iout, this%name, pakname)
+      call uzf_create(packobj, ipakid, ipaknum, inunit, iout, this%name, &
+                      pakname, mempath)
     case ('API6')
       call api_create(packobj, ipakid, ipaknum, inunit, iout, this%name, &
                       pakname, mempath)
